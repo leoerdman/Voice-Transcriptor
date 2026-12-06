@@ -119,6 +119,13 @@ export interface StopEnvelopeLike {
 export type StopTranscriptSource =
   /** The backend's ``final`` envelope, delivered verbatim. */
   | "envelope"
+  /**
+   * No envelope arrived and Solo was on: the live reading the gate let
+   * through, instead of a decode of the saved recording. The saved take
+   * holds every voice in the room, so decoding it would transcribe
+   * everyone — the one thing Solo exists to prevent.
+   */
+  | "live-gated"
   /** Full-audio decode of the saved recording (``transcribe-on-disk``). */
   | "ondisk-fallback"
   /** A non-streaming remote provider's own full-audio pass. */

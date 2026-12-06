@@ -42,6 +42,9 @@ export interface RecordingSaveInput {
    * ``SPOKEN_SECTION_LABEL``). Absent: the transcript is what was said.
    */
   spokenText?: string;
+  /** Why a provider produced no transcript; written to History as such,
+   *  never as "No speech captured". */
+  transcriptionError?: string;
   provider: string;
   model: string;
   language: string;
@@ -88,6 +91,7 @@ export function planRecordingSave(input: RecordingSaveInput): RecordingSavePlan 
     language: input.language,
   };
   if (input.spokenText !== undefined) common.spoken_text = input.spokenText;
+  if (input.transcriptionError) common.transcription_error = input.transcriptionError;
   if (input.archiveDir) common.archive_dir = input.archiveDir;
   if (recordedAtMs > 0) common.recorded_at_ms = String(Math.round(recordedAtMs));
   if (route === "save-from-path") {

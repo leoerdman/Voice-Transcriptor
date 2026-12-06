@@ -209,10 +209,16 @@ describe("resolveEmptyTranscriptCopy — why a take ended with no transcript", (
     expect(out.status).not.toContain("no speech");
   });
 
-  it("the capture's own evidence wins over a transcription failure", () => {
+  it("a provider failure is named even when the mic also looked quiet", () => {
     const mic = { status: "Recording saved, but the microphone delivered no audio.", tone: "error" as const };
-    expect(resolveEmptyTranscriptCopy({ evidence: mic, transcriptionFailure: "Couldn't transcribe: offline." }))
-      .toEqual({ ...mic, failed: false });
+    const out = resolveEmptyTranscriptCopy({
+      evidence: mic,
+      transcriptionFailure: "Couldn't transcribe: Deepgram is unreachable.",
+    });
+    expect(out.failed).toBe(true);
+    expect(out.tone).toBe("error");
+    expect(out.status).toContain("Couldn't transcribe: Deepgram is unreachable.");
+    expect(out.status).toContain(mic.status);
   });
 
   it("the final summary keeps the failure's copy and tone", () => {
@@ -310,6 +316,17 @@ describe("createSessionMetadataSaver — the History entry a stop writes", () =>
     // The live text is still archived as the source it is.
     expect(requests[0].sourceText).toBe("draft words the live stream heard");
     expect(requests[0].transcriptText).toBe("The final transcript the recovery pass produced");
+  });
+
+  it("passes a provider failure to the save", async () => {
+    const { save, requests } = saverWith({ liveSourceText: "" });
+    await save({
+      spokenTranscript: "",
+      transcriptText: "",
+      provider: "deepgram",
+      transcriptionError: "Couldn't transcribe: Deepgram is unreachable.",
+    });
+    expect(requests[0].transcriptionError).toBe("Couldn't transcribe: Deepgram is unreachable.");
   });
 
   it("names the entry after the final transcript when the live stream said nothing (local provider)", async () => {

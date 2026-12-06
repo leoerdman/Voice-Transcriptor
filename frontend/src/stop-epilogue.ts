@@ -155,6 +155,9 @@ export interface SessionSaveRequest {
    *  counts words in (backend ``SPOKEN_SECTION_LABEL``). */
   spokenText: string;
   provider: string;
+  /** Why a provider produced no transcript; History writes the failure,
+   *  not "No speech captured". */
+  transcriptionError?: string;
 }
 
 export interface SessionMetadataInput {
@@ -166,6 +169,7 @@ export interface SessionMetadataInput {
    *  status line ("[ Silence ]") on an empty session; "" otherwise. */
   transcriptText: string;
   provider: string;
+  transcriptionError?: string;
 }
 
 export interface SessionMetadataSaverDeps {
@@ -207,6 +211,7 @@ export function createSessionMetadataSaver(
       transcriptText: input.transcriptText,
       spokenText: input.spokenTranscript,
       provider: input.provider,
+      transcriptionError: input.transcriptionError,
     });
   }, deps.classify);
 }
@@ -422,15 +427,20 @@ export function resolveEmptyTranscriptCopy(input: {
   evidence: StopSummaryCopy;
   transcriptionFailure: string;
 }): EmptyTranscriptCopy {
-  if (input.evidence.status) return { ...input.evidence, failed: false };
   const failure = input.transcriptionFailure.trim();
   if (failure) {
+    // A provider that failed is the reason there is no transcript: the
+    // capture's own "the mic looked quiet" is a hint beside it, not a
+    // veto. Showing only the hint is how two API outages read as "no
+    // speech detected" on 2026-12-03.
+    const evidence = input.evidence.status ? ` ${input.evidence.status}` : "";
     return {
-      status: `${failure} The audio is saved — re-transcribe it from History.`,
+      status: `${failure}${evidence} The audio is saved — re-transcribe it from History.`,
       tone: "error",
       failed: true,
     };
   }
+  if (input.evidence.status) return { ...input.evidence, failed: false };
   return { status: NO_SPEECH_STATUS, tone: "info", failed: false };
 }
 

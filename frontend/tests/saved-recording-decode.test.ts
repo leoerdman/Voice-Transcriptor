@@ -165,10 +165,12 @@ describe("FL-08 · Re-transcribe's outcomes are kept", () => {
     expect(String(view.firstError)).toContain("dg upload 502");
   });
 
-  it("Deepgram failed and local heard nothing: an empty result, not an error", async () => {
-    const h = harness({ onDisk: new Error("x"), upload: new Error("x"), local: "" });
-    expect(savedDecodeFailureView(await runSavedRecordingDecode(persistedWithKey, h.deps)))
-      .toEqual({ kind: "empty", tried: ["Deepgram nova-3", "local Whisper large-v3"] });
+  it("Deepgram failed and local heard nothing: empty, but Deepgram's error is kept", async () => {
+    const h = harness({ onDisk: new Error("dg down"), upload: new Error("dg down"), local: "" });
+    const view = savedDecodeFailureView(await runSavedRecordingDecode(persistedWithKey, h.deps));
+    expect(view).toMatchObject({ kind: "empty", tried: ["Deepgram nova-3", "local Whisper large-v3"] });
+    if (view.kind !== "empty") throw new Error("unreachable");
+    expect(String(view.firstError)).toContain("dg down");
   });
 
   it("only local, failing: no First tail, and switching to local is not suggested", async () => {

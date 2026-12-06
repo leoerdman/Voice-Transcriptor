@@ -38,6 +38,7 @@ from fastapi import (
     File,
     Form,
     HTTPException,
+    Query,
     Request,
     UploadFile,
     WebSocket,
@@ -81,6 +82,26 @@ from backend.model_catalog import (
 )
 from backend.audio_mime import AUDIO_EXT_TO_MIME, audio_content_type
 from backend.media_tokens import MediaTokens
+from backend.audio_levels import frame_levels
+from backend.voice_embed import SpeakerEmbedder, SpeakerScorer, default_model_path
+from backend.voice_enrol import (
+    EnrolmentError,
+    decode_take,
+    enrol_prototypes,
+    enrol_take,
+    enrol_take_stats,
+    take_level_db,
+)
+from backend.voice_mask import VoiceMask
+from backend.voice_mask_worker import MaskState, MaskWorker
+from backend.voice_profiles import (
+    NAME_MAX_CHARS,
+    SLOTS,
+    ProfileError,
+    VoiceProfileStore,
+    thresholds_from_agreement,
+    thresholds_from_floor,
+)
 from backend.audio import (
     AudioError,
     compact_audio_chunks_for_remote,
@@ -1324,7 +1345,7 @@ def _delete_live_recovery(session_id: str) -> bool:
     # with the spool still present and the entry still offered, which is
     # the honest outcome; removing the spool first would end with a
     # discarded recording that still has a sidecar and looks discarded.
-    for suffix in (".json", ".pcm16"):
+    for suffix in (".json", ".pcm16", LIVE_SOLO_SPOOL_SUFFIX):
         for path in LIVE_RECOVERY_DIR.glob(f"{stem_glob}{suffix}"):
             path.unlink(missing_ok=True)
             removed = True
@@ -3364,7 +3385,7 @@ NO_SPEECH_PLACEHOLDER = "[No speech captured]"
 
 
 def _placeholder_source_text(
-    source_text: str, transcript_text: str, provider: str
+    source_text: str, transcript_text: str, provider: str, transcription_error: str = ""
 ) -> str:
     """The ONE rule for what an empty recognition writes to the file.
 
@@ -3379,6 +3400,9 @@ def _placeholder_source_text(
         return source_text
     if str(provider or "").strip().lower() == "none":
         return source_text
+    error = " ".join(str(transcription_error or "").split())[:240]
+    if error:
+        return f"[Transcription failed: {error}]"
     return NO_SPEECH_PLACEHOLDER
 
 
@@ -4935,6 +4959,14 @@ async def ws_transcribe(websocket: WebSocket):
         - ``{"type": "final", "text": str, "segments": [...],
              "durationSec": float}`` — the canonical transcript at end
           of session.
+        - ``{"type": "voice-mask", "state": str, "withheldSec": float,
+             "degraded": bool, "final": bool}`` — (only while a voice
+          profile is enabled) how much audio the target-speaker gate
+          zeroed before it reached the provider, sent on every change of
+          state and once more at stop (``final: true``). Drawn as a line
+          beside the pane, never merged into the transcript: a refused
+          voice is silence in the copy the provider reads, and silence
+          that nobody explains reads as lost speech (§5.3, §5.4).
         - ``{"type": "error", "error": str}`` — unrecoverable failure.
     """
     # Kick the recovery cleanup off the event loop — the websocket
@@ -5345,6 +5377,7 @@ def _finalize_live_recovery(recovery: dict) -> None:
         if recovery["bytes"] < LIVE_RECOVERY_MIN_BYTES:  # ~1s at LIVE_SAMPLE_RATE_HZ mono pcm16
             recovery["pcm_path"].unlink(missing_ok=True)
             recovery["meta_path"].unlink(missing_ok=True)
+            _discard_solo_spool(_solo_spool_for_recovery(recovery))
             return
         meta = dict(recovery["meta"])
         meta.update(
@@ -5455,6 +5488,157 @@ def _recovery_spool_seconds(recovery: Optional[dict]) -> float:
     return (size - size % 2) / float(LIVE_PCM_BYTES_PER_SEC)
 
 
+#: The forwarded copy of a Solo recording, beside the archive spool. The
+#: suffix is deliberately not ``.pcm16``: that is what a crash-time
+#: promotion lists and files as a take, and this file is a filter's
+#: output, never a recording. It is deleted when the session ends, and
+#: ages out with the recovery directory if the process dies first.
+LIVE_SOLO_SPOOL_SUFFIX = ".solo.pcm"
+
+
+def _solo_spool_path(recovery: Optional[dict]) -> Optional[Path]:
+    """Where the forwarded copy of this session lives, when it can exist."""
+    if not recovery:
+        return None
+    pcm_path = recovery.get("pcm_path")
+    if pcm_path is None:
+        return None
+    return Path(pcm_path).with_suffix(LIVE_SOLO_SPOOL_SUFFIX)
+
+
+def _solo_spool_for_recovery(recovery: Optional[dict]) -> Optional[dict]:
+    """The forwarded copy as a path-only handle, for a session that is over."""
+    path = _solo_spool_path(recovery)
+    return {"path": path} if path is not None else None
+
+
+def _open_solo_spool(recovery: Optional[dict]) -> Optional[dict]:
+    """Open the spool of the bytes the gate allowed through.
+
+    The recovery pass must re-decode exactly the audio the provider was
+    given, never the room. The take on disk keeps every byte (§1.2), so
+    the gated copy needs a file of its own: the ordinary spool is what
+    crash recovery promotes to History and it must stay unfiltered.
+    """
+    path = _solo_spool_path(recovery)
+    if path is None:
+        return None
+    try:
+        handle = path.open("wb", buffering=LIVE_RECOVERY_WRITE_BUFFER_BYTES)
+    except OSError as e:
+        logger.warning(
+            "Solo could not open its forwarded spool; the recovery pass will "
+            "not re-decode this recording: %s",
+            e,
+        )
+        return None
+    return {"path": path, "file": handle, "bytes": 0, "failed": False}
+
+
+def _record_solo_chunk(spool: Optional[dict], data: bytes) -> None:
+    """Keep one chunk of the forwarded copy, over the spool's own ceiling."""
+    if spool is None or spool.get("failed") or not data:
+        return
+    handle = spool.get("file")
+    if handle is None:  # already closed: the session's audio is complete
+        return
+    chunk = bytes(data)
+    if len(chunk) % 2:
+        chunk = chunk[:-1]
+        if not chunk:
+            return
+    if spool["bytes"] >= MAX_LIVE_RECOVERY_BYTES:
+        return
+    remaining = MAX_LIVE_RECOVERY_BYTES - int(spool["bytes"])
+    if len(chunk) > remaining:
+        chunk = chunk[: remaining - (remaining % 2)]
+        if not chunk:
+            return
+    try:
+        written = handle.write(chunk)
+    except OSError as e:
+        spool["failed"] = True
+        logger.warning(
+            "Solo forwarded spool write failed; the recovery pass will not "
+            "re-decode this recording: %s",
+            e,
+        )
+        return
+    spool["bytes"] += int(written or 0)
+
+
+def _close_solo_spool(spool: Optional[dict]) -> None:
+    """Flush and close the forwarded copy before the recovery pass reads it."""
+    if spool is None:
+        return
+    handle = spool.pop("file", None)
+    if handle is None or getattr(handle, "closed", False):
+        return
+    try:
+        handle.flush()
+        try:
+            os.fsync(handle.fileno())
+        except OSError:
+            pass
+    except OSError as e:
+        spool["failed"] = True
+        logger.warning("Solo forwarded spool flush failed: %s", e)
+    finally:
+        try:
+            handle.close()
+        except OSError as e:
+            logger.warning("Solo forwarded spool close failed: %s", e)
+
+
+def _solo_spool_bytes(spool: Optional[dict]) -> bytes:
+    """The forwarded PCM, or ``b""`` when there is none to read.
+
+    ``b""`` is not an error the caller may paper over with the raw spool:
+    with Solo on, no audio is the correct answer when the gated copy is
+    missing, because the alternative is the room's voices.
+    """
+    if not spool or spool.get("failed"):
+        return b""
+    _close_solo_spool(spool)
+    path = spool.get("path")
+    if path is None:
+        return b""
+    try:
+        size = Path(path).stat().st_size
+    except OSError as e:
+        logger.warning("Solo forwarded spool not readable at finalize: %s", e)
+        return b""
+    if size > MAX_RECOVERY_READ_BYTES:
+        logger.warning(
+            "Solo forwarded spool is %d B (> %d B); skipping finalize-time "
+            "recovery for this session",
+            size,
+            MAX_RECOVERY_READ_BYTES,
+        )
+        return b""
+    try:
+        data = Path(path).read_bytes()
+    except OSError as e:
+        logger.warning("Solo forwarded spool read failed at finalize: %s", e)
+        return b""
+    if len(data) % 2:
+        data = data[:-1]
+    return data
+
+
+def _discard_solo_spool(spool: Optional[dict]) -> None:
+    """Drop the forwarded copy once the envelope has no more use for it."""
+    if not spool:
+        return
+    path = spool.get("path")
+    if path is None:
+        return
+    try:
+        Path(path).unlink(missing_ok=True)
+    except OSError as e:
+        logger.debug("Solo forwarded spool delete skipped: %s", e)
+
+
 def _finalizing_payload(budget_sec: float, expects_more: bool) -> dict:
     """The ``finalizing`` announcement, built in ONE place.
 
@@ -5468,6 +5652,44 @@ def _finalizing_payload(budget_sec: float, expects_more: bool) -> dict:
         "type": "finalizing",
         "budgetMs": int(round(max(0.0, budget_sec) * 1000)),
         "expectsMore": bool(expects_more),
+    }
+
+
+def _voice_mask_event(snapshot: "MaskState") -> dict:
+    """The ``voice-mask`` state line, built in ONE place (§5.3, §5.4).
+
+    ``withheldSec`` is audio this gate zeroed on purpose: it never
+    reached the provider, and it is still in the recording. That pair is
+    the whole reason the message exists — without it, a transcript that
+    is missing a stranger's words *because the mask worked* reads, in the
+    pane, exactly like a transcript that lost them.
+
+    ``final`` marks the report sent at stop: the counter is then the
+    recording's total and no longer moves, so the pane can say "was
+    withheld" instead of "is being withheld".
+    """
+    return {
+        "type": "voice-mask",
+        "state": str(snapshot.state),
+        "withheldSec": float(snapshot.withheld_sec),
+        "degraded": bool(snapshot.degraded),
+        #: Solo could not identify this take at all: it withheld nothing, and
+        #: saying so is the answer - a guess at identity is not one.
+        "unverified": bool(snapshot.unverified),
+        "final": bool(snapshot.final),
+        # The cosine the last verdict was made on, and the pair it was
+        # compared with: the live meter draws the needle and the two lines
+        # from these, so what it shows is the gate's own arithmetic rather
+        # than a guess at it.
+        "score": None if snapshot.score is None else float(snapshot.score),
+        #: Which learned tracks matched this window, by slot: the card lights
+        #: those rows so the owner sees which version is winning right now.
+        "tracks": [{"slot": int(slot), "score": round(float(score), 4)} for slot, score in snapshot.tracks],
+        #: Seconds of this take the gate has been handed: the claim needs two,
+        #: and the button counts them out loud rather than refusing silently.
+        "heardSec": round(float(snapshot.heard_sec), 1),
+        "openAt": float(snapshot.open_at),
+        "closeAt": float(snapshot.close_at),
     }
 
 
@@ -5511,6 +5733,8 @@ async def _apply_live_recovery(
     api_key: str,
     announce: Optional[Callable[[float], None]] = None,
     announced_recovery_sec: float = 0.0,
+    solo_spool: Optional[dict] = None,
+    solo_gate: bool = False,
 ) -> dict:
     """Complete a ``final`` envelope from this backend's own audio spool.
 
@@ -5545,7 +5769,21 @@ async def _apply_live_recovery(
             # to be told so would put that cost on every one of them.
             # The byte count answers "how much audio is there" without
             # the read.
-            pcm=lambda: _recovery_spool_bytes(recovery),
+            #
+            # With Solo on, the audio is the FORWARDED copy and nothing
+            # else. The archive spool in ``recovery`` is the whole room
+            # (§1.2), and re-decoding it here put every voice back into
+            # the transcript after the gate had kept it off the wire —
+            # measured 2026-12-03: an 11 s take was forwarded 57% masked,
+            # and the saved transcript was restored from the raw spool by
+            # this very call. A missing forwarded copy is answered with
+            # no audio (the envelope stays unrepaired), never with the
+            # room.
+            pcm=(
+                (lambda: _solo_spool_bytes(solo_spool))
+                if solo_gate
+                else (lambda: _recovery_spool_bytes(recovery))
+            ),
             audio_sec=_recovery_spool_seconds(recovery),
             cfg=cfg,
             api_key=api_key,
@@ -5748,6 +5986,60 @@ async def _run_local_live_session(
     session = LiveSession(model_name=model, language=language)
     stop = asyncio.Event()
 
+    # ---- The gate (§3.1): the same one the provider path runs --------
+    #
+    # §3.1 puts the mask in the live receive loop, before whatever consumes
+    # the bytes. On this transport the consumer is the local pipeline rather
+    # than a socket, so the gate sits in the same place: after the recovery
+    # chunk, in front of the whisper ring. §3.5 still holds — with no
+    # profile enabled there is no object and the bytes take the old route,
+    # unchanged and unqueued.
+    #
+    # The hand-off is a queue and not a task per chunk: ``emit`` runs on the
+    # loop thread in submission order, and one consumer awaiting the queue
+    # is what keeps a refused window's silence exactly where its audio was.
+    mask_worker: Optional[MaskWorker] = None
+    mask_reports: set[asyncio.Task] = set()
+    pcm_queue: "asyncio.Queue[Optional[bytes]]" = asyncio.Queue()
+    sink: Optional[asyncio.Task] = None
+
+    def _publish_mask_state(snapshot: MaskState) -> None:
+        """Send one state line (§5.3 of COWORK_MASK). Loop thread only."""
+        try:
+            task = asyncio.get_running_loop().create_task(
+                _ws_send_json(websocket, _voice_mask_event(snapshot))
+            )
+        except RuntimeError:  # pragma: no cover - loop already gone
+            return
+        mask_reports.add(task)
+        task.add_done_callback(mask_reports.discard)
+
+    def _offer_masked(chunk: bytes) -> None:
+        pcm_queue.put_nowait(chunk)
+
+    async def pcm_sink() -> None:
+        while True:
+            chunk = await pcm_queue.get()
+            try:
+                if chunk is None:
+                    return
+                await session.append_pcm16le(chunk)
+            finally:
+                pcm_queue.task_done()
+
+    gate = recording_voice_mask()
+    if gate is not None:
+        sink = asyncio.create_task(pcm_sink(), name="ws-local-mask-sink")
+        mask_worker = MaskWorker(gate, _offer_masked, on_state=_publish_mask_state)
+        logger.info("voice-mask: on for this recording")
+
+    async def _forward_pcm(data: bytes) -> None:
+        """The one call site (§3.4): read a chunk, hand it on."""
+        if mask_worker is None:
+            await session.append_pcm16le(data)
+        else:
+            mask_worker.submit(data)
+
     async def receiver() -> None:
         try:
             while not stop.is_set():
@@ -5759,7 +6051,7 @@ async def _run_local_live_session(
                 if kind == "bytes":
                     data = msg["data"]
                     _record_recovery_chunk(recovery, data)
-                    await session.append_pcm16le(data)
+                    await _forward_pcm(data)
                     continue
                 if kind == "control":
                     if msg["payload"].get("type") == "finalize":
@@ -5817,6 +6109,26 @@ async def _run_local_live_session(
                 task.cancel()
         for task, what in ((rx, "local live receiver"), (tx, "local live transcriber")):
             await await_cancelled(task, what=what, log=logger)
+        # The gate's last window leaves here, in order and before the
+        # pipeline is asked for its tail: a byte still held when the
+        # envelope is built is the last second of the take cut off, which
+        # is §6.3's forbidden cut in a place no window test can see.
+        if mask_worker is not None:
+            try:
+                await mask_worker.close()
+                await asyncio.wait_for(pcm_queue.join(), timeout=5.0)
+                if sink is not None and not sink.done():
+                    sink.cancel()
+                    await await_cancelled(sink, what="local mask sink", log=logger)
+                if mask_reports:
+                    await asyncio.gather(*mask_reports, return_exceptions=True)
+                clear_active_voice_mask()
+                if mask_worker.degraded:
+                    logger.warning(
+                        "voice-mask: forwarded unmasked after falling behind"
+                    )
+            except Exception as e:  # noqa: BLE001 — the take outranks the gate
+                logger.warning("voice-mask: final flush incomplete: %s", e)
         # Best-effort final emit in case transcriber missed the tail.
         # Bounded (BUG-69): maybe_transcribe(force=True) awaits any
         # in-flight pass, and a wedged inference thread has no internal
@@ -6548,6 +6860,17 @@ async def _run_deepgram_live_session(
             # kept (marked above) for the renderer's own recovery (BW-11).
             logger.info("ws deepgram: client gone before finalize; recovery skipped")
             return
+        # No gate ran: the connect failed before the receive loop built
+        # one, so this spool is the whole room. With Solo on it must not
+        # be decoded — a transcript of everyone is worse than none, and
+        # the saved audio stays the owner's to re-transcribe deliberately.
+        solo_enabled = VOICE_PROFILES.enabled_slot() is not None
+        if solo_enabled:
+            logger.warning(
+                "ws deepgram: connect failed with Solo on; the archive spool "
+                "holds the whole room, so this take is not re-decoded and has "
+                "no transcript (the saved audio is untouched)"
+            )
         final_payload = await _apply_live_recovery(
             payload=final_payload,
             session=None,
@@ -6555,6 +6878,7 @@ async def _run_deepgram_live_session(
             cfg=dg_cfg,
             api_key=api_key,
             announce=lambda budget: _send_finalizing(budget, True),
+            solo_gate=solo_enabled,
         )
         # Every ``finalizing`` announcement reaches the renderer BEFORE
         # the envelope it bounds (BW-12).
@@ -6677,6 +7001,12 @@ async def _run_deepgram_live_session(
     pending_since: Optional[float] = None
     send_dropped_warned = False
 
+    #: The bytes this recording is allowed to reach a provider with, kept
+    #: beside the archive spool. The recovery pass re-decodes THIS, so a
+    #: window Solo refused cannot come back into the transcript through
+    #: the repair path. Opened only when a gate exists (see below).
+    solo_spool: Optional[dict] = None
+
     def _offer_pcm(data: bytes) -> None:
         """Hand captured audio to the sender. Never awaits, never blocks.
 
@@ -6692,6 +7022,10 @@ async def _run_deepgram_live_session(
         nonlocal send_dropped_bytes, swap_undelivered_bytes
         if not data:
             return
+        # Before the queue: audio dropped at the bound was never heard by
+        # the provider and the recovery pass is exactly what repairs that
+        # — but only with the gated copy, never the room's.
+        _record_solo_chunk(solo_spool, data)
         if (
             warm_probe_active
             and warm_probe_armed_at is None
@@ -6714,6 +7048,48 @@ async def _run_deepgram_live_session(
                 "— upstream is not accepting writes",
                 queued_bytes,
             )
+
+    # ---- The gate (§3.1): after the recovery chunk, before the queue ----
+    #
+    # ``None`` is the whole of "off" (§3.4): no object, no copy, no filter
+    # that runs and returns its input. Everything below then calls
+    # ``_offer_pcm`` exactly as it always did, on the same byte count.
+    #
+    # When a profile is enabled the gate owns the bytes between the
+    # renderer and the send queue, and it does so on one thread — one
+    # judgement of a 2 s window is 26 ms of the 50 ms hop, so inline work
+    # here would block this loop for half of every hop (§3.2's "one owner
+    # of time" is also why it is not in the sender).
+    mask_worker: Optional[MaskWorker] = None
+    # Reports are fire-and-forget frames on the socket this handler
+    # already owns: kept referenced until sent (asyncio holds only a weak
+    # reference to a task), and drained before the envelope below so the
+    # last state line is always in front of ``final``.
+    mask_reports: set[asyncio.Task] = set()
+
+    def _publish_mask_state(snapshot: MaskState) -> None:
+        """Send one state line (§5.3). Always on the loop thread."""
+        try:
+            task = asyncio.get_running_loop().create_task(
+                _ws_send_json(websocket, _voice_mask_event(snapshot))
+            )
+        except RuntimeError:  # pragma: no cover - loop already gone
+            return
+        mask_reports.add(task)
+        task.add_done_callback(mask_reports.discard)
+
+    gate = recording_voice_mask()
+    if gate is not None:
+        mask_worker = MaskWorker(gate, _offer_pcm, on_state=_publish_mask_state)
+        solo_spool = _open_solo_spool(recovery)
+        logger.info("voice-mask: on for this recording")
+
+    def _forward_pcm(data: bytes) -> None:
+        """The one call site (§3.4): read a chunk, hand it on."""
+        if mask_worker is None:
+            _offer_pcm(data)
+        else:
+            mask_worker.submit(data)
 
     async def _flush_frame(buf: bytearray, size: int) -> None:
         nonlocal pending_since, warm_replay_dropped
@@ -6951,7 +7327,7 @@ async def _run_deepgram_live_session(
     if preconnect_dropped_bytes:
         session.note_undelivered_audio(preconnect_dropped_bytes)
     for _chunk in pending_frames:
-        _offer_pcm(_chunk)
+        _forward_pcm(_chunk)
     pending_frames.clear()
 
     if preconnect_disconnected:
@@ -6966,7 +7342,9 @@ async def _run_deepgram_live_session(
         bytes_received += len(data)
         _record_recovery_chunk(recovery, data)
         if not _upstream_dead():
-            _offer_pcm(data)
+            # Solo sits between the frame and the wire: when a gate exists,
+            # what it withholds never reaches the provider.
+            _forward_pcm(data)
 
     async def _drain_finalize_tail(payload: dict) -> None:
         """C1/C2: drain in-flight binary frames on ``finalize``.
@@ -7141,6 +7519,33 @@ async def _run_deepgram_live_session(
         await cancel_and_await(warm_probe, what="deepgram warm probe", log=logger)
         warm_swap_requested = False
 
+        # §7.3's other half: the gate holds one window, so the recording's
+        # last two seconds are still inside it when the receiver stops.
+        # Flushing here — before the sentinel, which is what makes the
+        # stop's ordering a property of the queue — puts them behind
+        # every byte already forwarded and in front of ``Finalize``, so
+        # the tail is neither cut nor sent to a socket that has closed.
+        if mask_worker is not None:
+            try:
+                await mask_worker.close()
+            except Exception as e:  # pragma: no cover - teardown is best-effort
+                logger.warning("voice-mask: flush on finalize failed: %s", e)
+            # After close: every forwarded hop has reached ``_offer_pcm``,
+            # so the forwarded copy is complete and safe to read.
+            _close_solo_spool(solo_spool)
+            clear_active_voice_mask()
+            if mask_worker.degraded:
+                logger.warning(
+                    "voice-mask: this recording was forwarded unmasked after "
+                    "the gate fell behind"
+                )
+            # ``close`` reports the recording's total synchronously, and
+            # that report is one frame to send: awaiting it here is what
+            # makes "how much was withheld" ordered before the envelope
+            # that is about to say what arrived (§5.3).
+            if mask_reports:
+                await asyncio.gather(*tuple(mask_reports), return_exceptions=True)
+
         # Finalize must reach Deepgram AFTER every byte the renderer
         # sent (audit §3.6). The receiver has now stopped, so everything
         # it captured is already in the queue; the sentinel goes in
@@ -7290,6 +7695,7 @@ async def _run_deepgram_live_session(
             # retained (marked) for the renderer's own recovery (BW-11).
             _mark_recovery_error(recovery)
             logger.info("ws deepgram: client gone before the envelope; recovery skipped")
+            _discard_solo_spool(solo_spool)
         else:
             final_payload = await _apply_live_recovery(
                 payload=final_payload,
@@ -7299,12 +7705,16 @@ async def _run_deepgram_live_session(
                 api_key=api_key,
                 announce=_announce_recovery_extension,
                 announced_recovery_sec=announced_recovery_sec,
+                # The repair pass reads the gate's own output, not the room.
+                solo_spool=solo_spool,
+                solo_gate=gate is not None,
             )
             # Envelope out FIRST (C4) — everything below is teardown the
             # client no longer waits on — and after every ``finalizing``
             # announcement it bounds (BW-12).
             await _join_finalizing_sends()
             await _ws_send_json(websocket, final_payload)
+            _discard_solo_spool(solo_spool)
 
         try:
             await session.shutdown(wait_timeout=3.0)
@@ -8500,6 +8910,1085 @@ def disable_cli_access(request: Request, _auth: None = Depends(_require_api_auth
     return _cli_status_payload(request)
 
 
+# ── Cowork mask: three slots, one kept voice (§5.1, §7.4) ───────────────────
+#
+# Settings owns the press and nothing here owns the audio: a slot is a
+# vector, the take it came from stays in the recording archive, and this is
+# the only place the two meet (§5.5 — a take becomes a profile by an act,
+# never inferred). The mask itself will read `enabled()`; it never asks this
+# route, and the renderer therefore cannot become a second store.
+
+VOICE_PROFILES = VoiceProfileStore()
+
+
+#: The pair shown for a voice nobody has tuned: the diarizer's own scale,
+#: which is what the gate judges by once the room has two voices in it.
+from backend.voice_diarize import DEFAULT_CLOSE_MARGIN as _DEFAULT_CLOSE_AT, DEFAULT_OPEN_MARGIN as _DEFAULT_OPEN_AT
+
+
+def _voice_profiles_payload() -> dict[str, Any]:
+    """The three slots, who owns them, and whether the net's file is there."""
+    model = default_model_path()
+    return {
+        # Three entries always, ``None`` where a slot is empty: a list that
+        # shrinks is how a UI ends up renumbering the slots underneath the
+        # user's finger.
+        "slots": [
+            {
+                "slot": profile.slot,
+                "name": profile.name,
+                "created_at": profile.created_at,
+                # The pair this voice is judged by, tuned or derived, so
+                # the card can say which one it is showing.
+                # The diarizer's own scale, which is what the gate uses when
+                # the owner has not tuned this voice by hand.
+                "open_at": round(
+                    float(getattr(profile, "open_at", 0.0) or 0.0)
+                    or _DEFAULT_OPEN_AT,
+                    4,
+                ),
+                "close_at": round(
+                    float(getattr(profile, "close_at", 0.0) or 0.0)
+                    or _DEFAULT_CLOSE_AT,
+                    4,
+                ),
+                "tuned": bool(float(getattr(profile, "open_at", 0.0) or 0.0)),
+            }
+            if profile is not None
+            else None
+            for profile in VOICE_PROFILES.slots()
+        ],
+        "enabled_slot": VOICE_PROFILES.enabled_slot(),
+        # §6.2: whether the one file ships is the owner's decision, so the
+        # section reports the file's presence rather than offering a press
+        # that could only fail.
+        "model_available": model.is_file(),
+        "model_name": model.name,
+    }
+
+
+@app.get("/api/voice/profiles")
+def get_voice_profiles(_auth: None = Depends(_require_api_auth)):
+    return _voice_profiles_payload()
+
+
+@app.post("/api/voice/profiles/{slot}/enrol")
+def enrol_voice_profile(
+    slot: int,
+    payload: dict = Body(...),
+    _auth: None = Depends(_require_api_auth),
+):
+    recording_name = str(payload.get("recording_name") or "").strip()
+    if not recording_name:
+        raise HTTPException(status_code=400, detail="a profile is made from a recording")
+    if not default_model_path().is_file():
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                f"Solo needs models/{default_model_path().name} beside the app; "
+                "nothing can be learned without it"
+            ),
+        )
+    archive_dir = str(payload.get("archive_dir") or "").strip()
+    target_dir = (
+        _resolve_recordings_target_dir(archive_dir, create=False) if archive_dir else None
+    )
+    recording = _recording_path_or_404(recording_name, target_dir=target_dir)
+    audio_path = _recording_audio_path(recording.name, target_dir=target_dir)
+    if audio_path is None:
+        raise HTTPException(status_code=400, detail="this recording has no audio beside it")
+
+    # The store's label for its file. The caller may name it; the default is
+    # the recording's own stem, which is a label nobody chose and can easily
+    # be longer than the store allows ("Recovered 2026-11-13T12:06:54.364931"
+    # is 40). A label derived from a filename must never be the reason a press
+    # fails, so an over-long derivation falls back to what the UI calls the
+    # slot anyway.
+    name = str(payload.get("name") or "").strip() or Path(recording.name).stem
+    if len(name) > NAME_MAX_CHARS:
+        name = f"Voice {slot}"
+    embedder = SpeakerEmbedder()
+    try:
+        decoded = decode_take(audio_path)
+        vector, self_floor = enrol_take_stats(embedder, decoded)
+        level_db = take_level_db(decoded)
+    except EnrolmentError as e:
+        # Every refusal here is about the take the user chose, so it is a
+        # 400 with the reason: "no speech in this take" is actionable, a
+        # generic failure is not.
+        raise HTTPException(status_code=400, detail=_safe_error_text(e)) from None
+    except Exception as e:  # noqa: BLE001 — onnxruntime missing, weights corrupt
+        logger.exception("voice profile enrolment failed")
+        raise HTTPException(
+            status_code=500,
+            detail=f"enrolment failed: {_safe_error_text(e)}",
+        ) from None
+    finally:
+        # §2.2: unloaded when idle, and enrolment is the idlest this net
+        # ever is. The stage that keeps it warm during a session is §7.3's
+        # business, not a Settings press's.
+        embedder.close()
+
+    try:
+        VOICE_PROFILES.save(slot, name, vector, capture=str(audio_path), self_floor=self_floor, level_db=level_db)
+    except ProfileError as e:
+        raise HTTPException(status_code=400, detail=_safe_error_text(e)) from None
+    logger.info("voice profile saved in slot %s", slot)
+    return _voice_profiles_payload()
+
+
+@app.post("/api/voice/profiles/{slot}/enrol-now")
+def enrol_voice_profile_from_live(
+    slot: int,
+    payload: dict = Body(default={}),
+    _auth: None = Depends(_require_api_auth),
+):
+    """Learn a voice from the seconds just recorded — while the take runs.
+
+    The press happens when the other voice is actually talking, so the sample
+    is the same channel, the same room and the same moment the gate is judging.
+    A profile learned this way needs no second trip through History.
+    """
+    label = str(payload.get("name") or "").strip()
+    seconds = float(payload.get("seconds") or 20)
+    spool = sorted(
+        (path for path in LIVE_RECOVERY_DIR.glob("*.pcm16") if path.is_file()),
+        key=lambda path: path.stat().st_mtime,
+        reverse=True,
+    )
+    if not spool:
+        raise HTTPException(status_code=400, detail="no recording is running right now")
+    raw = spool[0].read_bytes()
+    span = int(seconds * LIVE_SAMPLE_RATE_HZ) * 2
+    if len(raw) < span // 2:
+        raise HTTPException(status_code=400, detail="not enough recorded yet; speak for a few seconds")
+    start = max(0, len(raw) - span)
+    start -= start % 2
+    embedder = SpeakerEmbedder()
+    try:
+        vector, self_floor = enrol_take_stats(embedder, raw[start:])
+    except EnrolmentError as e:
+        raise HTTPException(status_code=400, detail=_safe_error_text(e)) from None
+    finally:
+        embedder.close()
+    name = label or f"Voice {slot}"
+    if len(name) > NAME_MAX_CHARS:
+        name = f"Voice {slot}"
+    capture_path = _keep_enrolment_capture(slot, raw[start:])
+    VOICE_PROFILES.save(
+        slot,
+        name,
+        vector,
+        capture=str(capture_path),
+        self_floor=self_floor,
+        level_db=take_level_db(raw[start:]),
+    )
+    logger.info("voice profile saved in slot %s from the live take", slot)
+    return _voice_profiles_payload()
+
+@app.post("/api/voice/profiles/{slot}/enrol-last")
+def enrol_voice_profile_from_last_recording(
+    slot: int,
+    payload: dict = Body(default={}),
+    _auth: None = Depends(_require_api_auth),
+):
+    """Learn a voice from the newest recording in History — one press, no picking.
+
+    A profile captured through the card's microphone press is a different
+    channel from the recordings the gate judges: measured 2026-11-24, a press
+    profile scored its own owner at 0.336 against a take while a profile taken
+    from the take itself separated the two voices completely. Picking a
+    recording by name was the wrong question (the names are timestamps), but
+    the newest one needs no name at all.
+    """
+    newest = _newest_recording(None)
+    if newest is None:
+        raise HTTPException(
+            status_code=400, detail="there is no recording with audio to learn from yet"
+        )
+    name, directory = newest
+    audio = _recording_audio_path(name, target_dir=directory)
+    if audio is None:
+        raise HTTPException(status_code=400, detail="that recording has no audio beside it")
+    pcm = decode_take(audio)
+    # The largest voice of the take, not simply its first seconds: the owner
+    # records his own room, so he is the one who speaks most — while the first
+    # seconds belong to whoever happened to talk first, which on this desk was
+    # the neighbour, and learning those would enrol the stranger.
+    from backend.voice_diarize import _kmeans2
+    from backend.voice_embed import unit_vectors
+    from backend.voice_tune import window_starts
+
+    window_bytes = int(LIVE_SAMPLE_RATE_HZ * 2 * 2)
+    starts = window_starts(len(pcm), limit=400)
+    windows = [pcm[start : start + window_bytes] for start in starts]
+    vectors = unit_vectors(SpeakerEmbedder(), windows)
+    if not vectors:
+        raise HTTPException(status_code=400, detail="that recording holds no speech to learn from")
+    matrix = np.stack(vectors)
+    centroids, labels = _kmeans2(matrix)
+    share = [int((labels == index).sum()) for index in (0, 1)]
+    dominant = int(np.argmax(share))
+    vector = centroids[dominant]
+    self_floor = float(np.median(matrix[labels == dominant] @ centroids[dominant]))
+    level = take_level_db(pcm)
+    label = str(payload.get("name") or "").strip()
+    current = VOICE_PROFILES.profiles().get(int(slot))
+    label = label or (current.name if current is not None else f"Voice {slot}")
+    capture_path = _keep_enrolment_capture(slot, pcm[: window_bytes * min(len(windows), 10)])
+    VOICE_PROFILES.save(
+        slot,
+        label,
+        vector,
+        capture=str(capture_path),
+        self_floor=self_floor,
+        level_db=level,
+    )
+    logger.info(
+        "voice profile saved in slot %s from the newest recording %s", slot, name
+    )
+    return _voice_profiles_payload()
+
+
+@app.post("/api/voice/profiles/{slot}/enrol-mid")
+def enrol_voice_profile_from_middle(
+    slot: int,
+    payload: dict = Body(default={}),
+    _auth: None = Depends(_require_api_auth),
+):
+    """Learn a voice from the MIDDLE of a recording the user chose.
+
+    The desk's calls have one shape: the owner speaks first, the other voice
+    joins in the middle. A profile learned from a press is a different channel
+    from the call's audio (measured: 0.38 to the kept voice against 0.59 for a
+    profile taken from a take), so the ten seconds in the middle of a real
+    recording are the sample that matches what the gate will hear.
+    """
+    label = str(payload.get("name") or "").strip()
+    recording = str(payload.get("recording_name") or "").strip()
+    if not recording:
+        raise HTTPException(status_code=400, detail="choose a recording first")
+    archive = str(payload.get("archive_dir") or "").strip() or str(_resolve_recordings_dir())
+    # The list names the transcript; the audio sits beside it under another
+    # extension. One resolver answers that question for the whole app.
+    path = _recording_audio_path(recording, target_dir=Path(archive))
+    if path is None or not path.is_file():
+        raise HTTPException(status_code=400, detail="that recording has no audio")
+    pcm = decode_take(path)
+    seconds = float(payload.get("seconds") or 20)
+    span = int(seconds * LIVE_SAMPLE_RATE_HZ) * 2
+    if len(pcm) < span:
+        raise HTTPException(status_code=400, detail="that recording is shorter than the sample")
+    # Where in the recording the sample sits: 0 is the start, 1 the end. The
+    # owner knows where the other voice speaks; the middle is only a guess and
+    # measured wrong on the first call it was tried on (the middle was the
+    # owner's own voice).
+    position = min(1.0, max(0.0, float(payload.get("position", 0.5))))
+    start = int((len(pcm) - span) * position) // 2 * 2
+    embedder = SpeakerEmbedder()
+    try:
+        vector, self_floor = enrol_take_stats(embedder, pcm[start : start + span])
+    except EnrolmentError as e:
+        raise HTTPException(status_code=400, detail=_safe_error_text(e)) from None
+    finally:
+        embedder.close()
+    name = label or Path(recording).stem
+    if len(name) > NAME_MAX_CHARS:
+        name = f"Voice {slot}"
+    capture_path = _keep_enrolment_capture(slot, pcm[start : start + span])
+    VOICE_PROFILES.save(
+        slot,
+        name,
+        vector,
+        capture=str(capture_path),
+        self_floor=self_floor,
+        level_db=take_level_db(pcm[start : start + span]),
+    )
+    logger.info("voice profile saved in slot %s from the middle of %s", slot, recording[:40])
+    return _voice_profiles_payload()
+
+@app.post("/api/voice/profiles/{slot}/enrol-latest")
+def enrol_voice_profile_from_latest(
+    slot: int,
+    payload: dict = Body(default={}),
+    _auth: None = Depends(_require_api_auth),
+):
+    """Learn a voice from the newest recording — one press, no file picking.
+
+    The recording itself is the sample, so the profile is learned from the same
+    microphone and the same room the desk will judge (§5.5). Everything else is
+    the file route's own work: one place decides what a take can teach.
+    """
+    directory = _resolve_recordings_dir()
+    # The same list History shows: the takes live in per-session folders, so a
+    # walk of the root finds none of them and the press would say "no
+    # recording" over a library of thirty.
+    items = _build_recordings_list_payload(directory).get("items") or []
+    newest = None
+    for item in items:
+        name = str(item.get("name") or "")
+        # A recovered fragment is the tail of an interrupted recording, not a
+        # sample of a voice: it has no audio of its own and teaching from it
+        # writes a profile of nothing. Only takes with audio can teach.
+        if not name or "Recovered" in name or not item.get("has_audio"):
+            continue
+        if not str(item.get("modified_at") or ""):
+            continue
+        if newest is None or str(item["modified_at"]) > str(newest["modified_at"]):
+            newest = item
+    if newest is None:
+        raise HTTPException(status_code=400, detail="no recording to learn from yet")
+    name = str(payload.get("name") or "").strip()
+    request = {
+        "recording_name": newest.get("name"),
+        "archive_dir": str(newest.get("archive_dir") or ""),
+        "name": name or Path(str(newest.get("name"))).stem,
+    }
+    return enrol_voice_profile(slot, payload=request, _auth=None)
+
+
+#: How long the card gives a press to speak, in seconds. Solo's window is
+#: two seconds and `voice_enrol` refuses anything shorter, so six is the
+#: shortest span a person can read a sentence into without hurrying.
+ENROL_LIVE_SECONDS = 20
+#: A body longer than this is not an enrolment; it is a recording that arrived
+#: at the wrong route.
+ENROL_LIVE_MAX_SECONDS = 30
+
+
+def _keep_enrolment_capture(slot: int, pcm: bytes) -> Path:
+    """Write the press to its own WAV beside the profiles, labelled by slot and time."""
+    import wave
+    from datetime import datetime, timezone
+
+    directory = VOICE_PROFILES.captures_dir
+    directory.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    path = directory / f"slot{slot}-{stamp}.wav"
+    with wave.open(str(path), "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(LIVE_SAMPLE_RATE_HZ)
+        handle.writeframes(pcm)
+    return path
+
+
+@app.post("/api/voice/profiles/{slot}/enrol-live")
+def enrol_voice_profile_live(
+    slot: int,
+    audio: bytes = Body(..., media_type="application/octet-stream"),
+    name: str = Query(""),
+    _auth: None = Depends(_require_api_auth),
+):
+    """A profile made from the seconds the card just recorded.
+
+    The body is what the browser captured and no more: 16 kHz, mono, PCM16LE,
+    no container. Nothing is written to History — an enrolment is a
+    measurement, not a take — so the store's label is the slot's own name;
+    there is no file to derive one from. Kept `def` rather than `async` for the
+    same reason the file-based route is: the embedder is CPU work, and a
+    threadpool is where FastAPI puts it.
+    """
+    if not default_model_path().is_file():
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                f"Solo needs models/{default_model_path().name} beside the app; "
+                "nothing can be learned without it"
+            ),
+        )
+    # Whole frames only: an odd trailing byte is half a sample, and slicing it
+    # here is cheaper than explaining a misaligned vector later.
+    pcm = bytes(audio[: len(audio) - (len(audio) % 2)])
+    if len(pcm) < LIVE_PCM_BYTES_PER_SEC * 2:
+        raise HTTPException(
+            status_code=400,
+            detail="Solo needs at least two seconds of speech; hold the switch a little longer",
+        )
+    if len(pcm) > LIVE_PCM_BYTES_PER_SEC * ENROL_LIVE_MAX_SECONDS:
+        # The message names the ceiling, not the span the card offers: a caller
+        # past the ceiling is not six seconds short of an enrolment, it is
+        # posting something else to this route.
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"that is longer than an enrolment; this route takes at most "
+                f"{ENROL_LIVE_MAX_SECONDS} seconds"
+            ),
+        )
+
+    embedder = SpeakerEmbedder()
+    try:
+        vector, self_floor = enrol_take_stats(embedder, pcm)
+        level_db = take_level_db(pcm)
+    except EnrolmentError as e:
+        # "no speech Solo could hear" is the common one: the press was
+        # held in a quiet room. It is about what was said, so it is a 400.
+        raise HTTPException(status_code=400, detail=_safe_error_text(e)) from None
+    except Exception as e:  # noqa: BLE001 — onnxruntime missing, weights corrupt
+        logger.exception("voice profile enrolment failed")
+        raise HTTPException(
+            status_code=500,
+            detail=f"enrolment failed: {_safe_error_text(e)}",
+        ) from None
+    finally:
+        embedder.close()
+
+    capture_path = _keep_enrolment_capture(slot, pcm)
+    # Called as a function (tests, instrumentation) `name` is the Query marker
+    # rather than a string; only a real string can be a label.
+    asked = " ".join(name.split()) if isinstance(name, str) else ""
+    label = asked or f"Voice {slot}"
+    try:
+        VOICE_PROFILES.save(slot, label, vector, capture=str(capture_path), self_floor=self_floor, level_db=level_db)
+    except ProfileError as e:
+        raise HTTPException(status_code=400, detail=_safe_error_text(e)) from None
+    logger.info(
+        "voice profile %r learned into slot %s; capture kept at %s",
+        label, slot, capture_path.name,
+    )
+    return _voice_profiles_payload()
+
+
+@app.get("/api/voice/tracks/overlap")
+def voice_track_overlap(_auth: None = Depends(_require_api_auth)):
+    """How alike the learned tracks are, so a redundant one can be dropped.
+
+    Seven tracks are versions of one voice, and versions drift towards each
+    other: two learned in the same room on the same day say nothing new while
+    both cost a comparison and confuse the choice of owner. This is the fact
+    the owner needs to delete one — not a guess about which.
+    """
+    import numpy as np
+
+    profiles = VOICE_PROFILES.profiles()
+    tracks = []
+    for slot in sorted(profiles):
+        entry = profiles[slot]
+        vector = np.asarray(entry.vector, dtype=np.float64)
+        norm = float(np.linalg.norm(vector)) or 1.0
+        tracks.append({"slot": slot, "name": entry.name, "unit": vector / norm})
+    pairs = []
+    for left in range(len(tracks)):
+        for right in range(left + 1, len(tracks)):
+            similarity = float(np.dot(tracks[left]["unit"], tracks[right]["unit"]))
+            pairs.append(
+                {
+                    "a": tracks[left]["slot"],
+                    "a_name": tracks[left]["name"],
+                    "b": tracks[right]["slot"],
+                    "b_name": tracks[right]["name"],
+                    "similarity": round(similarity, 3),
+                    "redundant": similarity >= REDUNDANT_TRACK_COSINE,
+                }
+            )
+    pairs.sort(key=lambda pair: -pair["similarity"])
+    return {
+        "tracks": [{"slot": item["slot"], "name": item["name"]} for item in tracks],
+        "pairs": pairs,
+        "threshold": REDUNDANT_TRACK_COSINE,
+    }
+
+
+@app.post("/api/voice/profiles/{slot}/enable")
+def enable_voice_profile(slot: int, _auth: None = Depends(_require_api_auth)):
+    # A profile learned before the gate measured a voice (its own floor and its
+    # own level) cannot be judged: switching it on would look like it works and
+    # refuse everything, which is the one failure a user must not be able to
+    # cause by pressing a switch. Refuse it with the only useful instruction.
+    #
+    # 0.0 means "not measured", never a level: a level is a negative dBFS
+    # number, so the `<= 0.0` this used to say refused every real profile —
+    # measured 2026-11-25, Solo turned off once and could not be turned back on
+    # because its own level read −53.0.
+    target = VOICE_PROFILES.profiles().get(int(slot))
+    if target is not None and (target.self_floor <= 0.0 or target.level_db == 0.0):
+        raise HTTPException(
+            status_code=400,
+            detail="this voice was learned before Solo could measure it: learn it again",
+        )
+    try:
+        VOICE_PROFILES.set_enabled(slot)
+    except ProfileError as e:
+        # Enabling an empty slot is the one way Settings can ask for a voice
+        # that is not there; the store refuses, and the section re-reads.
+        raise HTTPException(status_code=400, detail=_safe_error_text(e)) from None
+    return _voice_profiles_payload()
+
+
+@app.post("/api/voice/disable")
+def disable_voice_profiles(_auth: None = Depends(_require_api_auth)):
+    """Keep nobody: nothing is let through, so the gate has nothing to keep (§5.1)."""
+    VOICE_PROFILES.set_enabled(None)
+    return _voice_profiles_payload()
+
+
+@app.delete("/api/voice/profiles/{slot}")
+def delete_voice_profile(slot: int, _auth: None = Depends(_require_api_auth)):
+    VOICE_PROFILES.delete(slot)
+    return _voice_profiles_payload()
+
+
+
+#: Two learned versions this alike say the same thing twice: the owner can
+#: drop one without losing a voice he would still be caught by.
+REDUNDANT_TRACK_COSINE = 0.85
+
+#: How much of the take a claim needs before it means anything: two seconds,
+#: because that is one window of the gate and a shorter sample is mostly noise.
+CLAIM_MIN_SECONDS = 2.0
+
+
+def _gate_thresholds_for(profile) -> tuple[float, float]:
+    """The pair the running gate uses for this voice.
+
+    One function for both readers — the recording's gate and the tuner — so the
+    lines the owner drags are the lines the audio is judged by. A hand-tuned
+    pair wins; otherwise it is the diarizer's own scale, where 0.5 means "as
+    close to this room's owner voice as to the other one".
+    """
+    from backend.voice_diarize import DEFAULT_CLOSE_MARGIN, DEFAULT_OPEN_MARGIN
+
+    tuned_open = float(getattr(profile, "open_at", 0.0) or 0.0)
+    tuned_close = float(getattr(profile, "close_at", 0.0) or 0.0)
+    if 0.0 < tuned_close <= tuned_open:
+        return tuned_open, tuned_close
+    return DEFAULT_OPEN_MARGIN, DEFAULT_CLOSE_MARGIN
+
+def _newest_recording(target_dir: Optional[Path]) -> Optional[tuple[str, Path]]:
+    """The take the tuner opens on: the newest recording that has audio, and its dir.
+
+    Scanned over the History surface's own directories, not just the archive
+    root: this desk files its takes under collection folders ("Live Capsule"),
+    and a scan of the root alone found an empty archive and a dead picker. The
+    directory comes back with the name because that is what later lookups need.
+    """
+    directory = target_dir or _resolve_recordings_dir()
+    scan_dirs = [directory] if target_dir is not None else _recordings_scan_dirs(directory)
+    newest: Optional[tuple[float, str, Path]] = None
+    for scan_dir in scan_dirs:
+        try:
+            candidates = list(_iter_recording_text_files(scan_dir))
+        except OSError:
+            continue
+        for path in candidates:
+            try:
+                stamp = path.stat().st_mtime
+            except OSError:
+                continue
+            if _recording_audio_path(path.name, target_dir=scan_dir) is None:
+                continue
+            if newest is None or stamp > newest[0]:
+                newest = (stamp, path.name, scan_dir)
+    return (newest[1], newest[2]) if newest is not None else None
+
+
+@app.get("/api/voice/profiles/{slot}/tune")
+def tune_voice_profile(
+    slot: int,
+    recording_name: str = Query(""),
+    archive_dir: str = Query(""),
+    _auth: None = Depends(_require_api_auth),
+):
+    """Every window of a take, scored against a slot's voice.
+
+    The user asked to see which parameters work instead of asking for one more
+    guess, so this returns the numbers the gate actually compares: one cosine
+    and one level per window, plus the pair the profile is judged by.
+    """
+    profile = VOICE_PROFILES.profiles().get(int(slot))
+    if profile is None:
+        raise HTTPException(status_code=404, detail="there is no voice in that slot")
+    if not default_model_path().is_file():
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                f"Solo needs models/{default_model_path().name} beside the app; "
+                "nothing can be scored without it"
+            ),
+        )
+    target_dir = (
+        _resolve_recordings_target_dir(archive_dir, create=False)
+        if str(archive_dir or "").strip()
+        else None
+    )
+    name = str(recording_name or "").strip()
+    if not name:
+        newest = _newest_recording(target_dir)
+        if newest is None:
+            raise HTTPException(
+                status_code=404, detail="there is no recording with audio to tune against"
+            )
+        name, target_dir = newest
+    # A name from the picker arrives without its directory, and this desk files
+    # takes under collection folders: resolve it over the same surface History
+    # shows rather than only the archive root.
+    search_dirs = (
+        [target_dir] if target_dir is not None else _recordings_scan_dirs(_resolve_recordings_dir())
+    )
+    recording: Optional[Path] = None
+    for candidate_dir in search_dirs:
+        try:
+            recording = _recording_path_or_404(name, target_dir=candidate_dir)
+        except HTTPException:
+            continue
+        break
+    if recording is None:
+        raise HTTPException(status_code=404, detail="recording not found")
+    audio_path = _recording_audio_path(recording.name, target_dir=recording.parent)
+    if audio_path is None:
+        raise HTTPException(status_code=400, detail="this recording has no audio beside it")
+
+    from backend.voice_tune import score_take
+
+    embedder = SpeakerEmbedder()
+    try:
+        pcm = decode_take(audio_path)
+        windows = score_take(
+            embedder,
+            profile.vector,
+            pcm,
+            near_level_db=float(getattr(profile, "level_db", 0.0) or 0.0),
+        )
+    except EnrolmentError as e:
+        raise HTTPException(status_code=400, detail=_safe_error_text(e)) from None
+    except Exception as e:  # noqa: BLE001 — onnxruntime missing, weights corrupt
+        logger.exception("voice tuning failed")
+        raise HTTPException(
+            status_code=500, detail=f"tuning failed: {_safe_error_text(e)}"
+        ) from None
+    finally:
+        embedder.close()
+
+    opened, closed = _gate_thresholds_for(profile)
+    return {
+        "slot": profile.slot,
+        "name": profile.name,
+        "recording": recording.name,
+        "self_floor": round(float(profile.self_floor), 4),
+        "level_db": round(float(getattr(profile, "level_db", 0.0) or 0.0), 1),
+        "open_at": round(opened, 4),
+        "close_at": round(closed, 4),
+        "tuned": bool(float(getattr(profile, "open_at", 0.0) or 0.0)),
+        "windows": windows,
+    }
+
+
+@app.post("/api/voice/profiles/{slot}/thresholds")
+def set_voice_thresholds(
+    slot: int,
+    payload: dict = Body(default={}),
+    _auth: None = Depends(_require_api_auth),
+):
+    """Keep the pair the owner dragged to (0, 0 restores the floor's own pair)."""
+    try:
+        opened = float(payload.get("open_at") or 0.0)
+        closed = float(payload.get("close_at") or 0.0)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="a threshold is a number") from None
+    try:
+        VOICE_PROFILES.set_thresholds(slot, opened, closed)
+    except ProfileError as e:
+        raise HTTPException(status_code=400, detail=_safe_error_text(e)) from None
+    logger.info("voice slot %s tuned to open %.3f / close %.3f", slot, opened, closed)
+    return _voice_profiles_payload()
+
+
+@app.post("/api/voice/profiles/{slot}/tune-live")
+def start_live_voice_tune(slot: int, _auth: None = Depends(_require_api_auth)):
+    """Open a microphone session that scores every window as it arrives.
+
+    The tuner about old recordings asked the wrong question: the take could not
+    be named, and the number the owner wanted was about his microphone. This
+    holds the weights for the life of one listening session instead.
+    """
+    profile = VOICE_PROFILES.profiles().get(int(slot))
+    if profile is None:
+        raise HTTPException(status_code=404, detail="there is no voice in that slot")
+    if not default_model_path().is_file():
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                f"Solo needs models/{default_model_path().name} beside the app; "
+                "nothing can be scored without it"
+            ),
+        )
+    from backend.voice_tune_live import LIVE_TUNE, LiveTuneSession
+
+    embedder = SpeakerEmbedder()
+    try:
+        session = LiveTuneSession(
+            embedder,
+            profile.vector,
+            slot=profile.slot,
+            near_level_db=float(getattr(profile, "level_db", 0.0) or 0.0),
+        )
+    except Exception:
+        embedder.close()
+        raise
+    token = LIVE_TUNE.start(session)
+    # The same pair the gate judges by, from the same function: a tuner whose
+    # lines sat at 0.558/0.474 while the gate opened at 0.50 was showing the
+    # owner a number that decided nothing.
+    opened, closed = _gate_thresholds_for(profile)
+    logger.info("live tune session %s opened for slot %s", token[:8], slot)
+    return {
+        "token": token,
+        "slot": profile.slot,
+        "name": profile.name,
+        "self_floor": round(float(profile.self_floor), 4),
+        "level_db": round(float(getattr(profile, "level_db", 0.0) or 0.0), 1),
+        "open_at": round(opened, 4),
+        "close_at": round(closed, 4),
+        "tuned": bool(float(getattr(profile, "open_at", 0.0) or 0.0)),
+    }
+
+
+@app.post("/api/voice/tune-live/{token}/feed")
+def feed_live_voice_tune(
+    token: str,
+    audio: bytes = Body(..., media_type="application/octet-stream"),
+    _auth: None = Depends(_require_api_auth),
+):
+    """Score whatever windows this chunk of microphone audio completes."""
+    from backend.voice_tune_live import LIVE_TUNE, MAX_FEED_SECONDS
+    from backend.audio_constants import pcm16_bytes_per_sec, LIVE_SAMPLE_RATE_HZ
+
+    session = LIVE_TUNE.get(token)
+    if session is None:
+        raise HTTPException(status_code=404, detail="this listening session has ended")
+    limit = int(pcm16_bytes_per_sec(LIVE_SAMPLE_RATE_HZ) * MAX_FEED_SECONDS)
+    if len(audio) > limit:
+        raise HTTPException(
+            status_code=400,
+            detail=f"a feed carries at most {int(MAX_FEED_SECONDS)} seconds of audio",
+        )
+    return {"windows": session.feed(audio)}
+
+
+@app.delete("/api/voice/tune-live/{token}")
+def stop_live_voice_tune(token: str, _auth: None = Depends(_require_api_auth)):
+    """End a listening session and release the weights it was holding."""
+    from backend.voice_tune_live import LIVE_TUNE
+
+    stopped = LIVE_TUNE.stop(token)
+    return {"stopped": bool(stopped)}
+
+
+#: What the current claim learned, so the name step stores the same voice:
+#: its vector, the voice's own floor and the level it spoke at. A track saved
+#: without the last two cannot be switched on - the enable route refuses a
+#: voice "learned before Solo could measure it".
+from typing import Any  # noqa: E402  (kept beside the state it types)
+_ACTIVE_VOICE_CLAIM: list[Any] = [None]
+
+
+#: The gate of the recording that is running, so one press can tell it whose
+#: voice is whose. Set by ``recording_voice_mask`` at the start and cleared
+#: when the take stops: a claim about one recording must not outlive it.
+_ACTIVE_VOICE_MASK: Optional[VoiceMask] = None
+
+
+@app.post("/api/voice/claim")
+def claim_voice_for_recording(
+    payload: dict = Body(default={}),
+    _auth: None = Depends(_require_api_auth),
+):
+    """Tell the running gate which voice is the owner's, from the last seconds.
+
+    Inference has failed on this desk every way it can: the first speaker of a
+    take was the neighbour, the majority speaker of another was the neighbour,
+    and the enrolled profile could not separate the two across takes (0.29 for
+    the owner against 0.35 for the stranger). One press during the recording
+    settles it, and a settled reference separates by 0.4.
+    """
+    import numpy as np
+
+    global _ACTIVE_VOICE_MASK
+    mask = _ACTIVE_VOICE_MASK
+    if mask is None:
+        raise HTTPException(status_code=400, detail="no recording is running with Solo on")
+    scorer = getattr(mask, "scorer", None)
+    if scorer is None or not hasattr(scorer, "set_owner"):
+        raise HTTPException(status_code=400, detail="this recording cannot be claimed")
+    # The windows the gate has already heard are the reference: same audio,
+    # same pipeline, same level as every decision it will make. Reading a
+    # spool file instead was a race - it was empty at the moment of the press,
+    # so the button answered 400 while the take was in full flow.
+    # The audio the gate itself was handed, from memory: no spool file, no lag,
+    # no race with a writer. Embedding it here is the same pipeline the gate
+    # will judge with, so the reference cannot come from another channel.
+    audio = (
+        mask.claim_audio(10.0)
+        if hasattr(mask, "claim_audio")
+        else (mask.recent_audio(10.0) if hasattr(mask, "recent_audio") else b"")
+    )
+    heard = len(audio) / (LIVE_SAMPLE_RATE_HZ * 2)
+    if len(audio) < CLAIM_MIN_SECONDS * LIVE_SAMPLE_RATE_HZ * 2:
+        raise HTTPException(
+            status_code=400,
+            detail=f"heard {heard:.1f} s of this take - the press needs {CLAIM_MIN_SECONDS:.0f} s, keep speaking",
+        )
+    embedder = SpeakerEmbedder()
+    try:
+        # The press measures the same two numbers an enrolment does, from the
+        # same seconds: the voice's own floor and its level. Storing zeros was
+        # the press writing a track that could never be switched on - the
+        # enable route refuses a track learned before Solo could measure it,
+        # and says "learn it again" about a track made a second earlier.
+        vector, self_floor = enrol_take_stats(embedder, audio)
+        level_db = take_level_db(audio)
+        # The voice as several of its own windows, and how well the take agrees
+        # with itself: the pair that judges this track is derived from the
+        # second, and the first is what makes a noisy window still match.
+        prototypes, agreement = enrol_prototypes(embedder, audio)
+    except EnrolmentError:
+        raise HTTPException(status_code=400, detail="no voice was heard in those seconds") from None
+    finally:
+        embedder.close()
+    if vector is None:
+        raise HTTPException(status_code=400, detail="no voice was heard in those seconds")
+    scorer.set_owner(vector)
+    # Kept here so the name step can store the same voice without asking the
+    # microphone again - the vector is the press's whole result.
+    _ACTIVE_VOICE_CLAIM[0] = {
+        "vector": np.asarray(vector, dtype=np.float64),
+        "self_floor": float(self_floor),
+        "level_db": float(level_db),
+        "prototypes": [np.asarray(item, dtype=np.float64) for item in prototypes],
+        "agreement": float(agreement),
+    }
+    logger.info("voice claimed for the running recording from its own windows")
+    return {"claimed": True, "seconds": round(heard, 1)}
+
+
+@app.post("/api/voice/claim/save")
+def save_claimed_voice(
+    payload: dict = Body(default={}),
+    _auth: None = Depends(_require_api_auth),
+):
+    """Store the voice just claimed as a track, under the name it was given.
+
+    This is the only way a track is learned now: from the take the owner is
+    actually making, through the same pipeline the gate judges with. The
+    recording press in Settings is gone because a profile learned away from a
+    take lives in another channel — which is why Solo kept failing to
+    recognise its own owner (0.34 against a 0.42 close, measured 2026-11-24).
+    """
+    claim = _ACTIVE_VOICE_CLAIM[0]
+    if not claim:
+        raise HTTPException(
+            status_code=400,
+            detail="no voice has been claimed in this recording yet - press That is me first",
+        )
+    name = " ".join(str(payload.get("name") or "").split())[:NAME_MAX_CHARS]
+    if not name:
+        raise HTTPException(status_code=400, detail="a track needs a name")
+    taken = set(VOICE_PROFILES.profiles())
+    slot = next((index for index in range(1, SLOTS + 1) if index not in taken), None)
+    if slot is None:
+        raise HTTPException(
+            status_code=409,
+            detail=f"all {SLOTS} tracks are full - remove one in Settings first",
+        )
+    try:
+        # With the numbers the press measured: a track written with zeros can
+        # never be switched on, and the card would say "learn it again" about
+        # a track the owner had just made.
+        VOICE_PROFILES.save(
+            slot,
+            name,
+            claim["vector"],
+            self_floor=float(claim["self_floor"]),
+            level_db=float(claim["level_db"]),
+            prototypes=claim.get("prototypes") or (),
+        )
+        # The pair this voice is judged by comes out of the same take: how alike
+        # its own windows are, in shares - never a number somebody picked. A
+        # different desk therefore moves the gate with itself instead of needing
+        # a hand to retune it.
+        open_at, close_at = thresholds_from_agreement(float(claim.get("agreement") or 0.0))
+        VOICE_PROFILES.set_thresholds(slot, open_at, close_at)
+        # The voice just claimed is the one the next take must be judged
+        # against: saving it into a free slot while another slot stayed
+        # enabled left the old (possibly room-trained) track deciding, so the
+        # press changed nothing the owner could hear. An explicit press
+        # outranks whatever was enabled before it.
+        VOICE_PROFILES.set_enabled(slot)
+    except ProfileError as e:
+        raise HTTPException(status_code=400, detail=_safe_error_text(e)) from None
+    logger.info("claimed voice saved as track %s (%r)", slot, name)
+    try:
+        # The ruler this track is judged against: the voices on this desk that
+        # are not it. Built here because this is the one moment the desk knows
+        # exactly which voice it is comparing everything else with.
+        ruled = _refresh_voice_cohort(claim["vector"])
+        if ruled:
+            # The pair written above is in the cosine scale; with a ruler the gate
+            # reads z, so the track keeps the pair of the scale it will be judged
+            # by. One number, one meaning.
+            from backend.voice_cohort import pair_from_z as cohort_pair
+
+            open_at, close_at = cohort_pair()
+            VOICE_PROFILES.set_thresholds(slot, open_at, close_at)
+    except Exception:  # noqa: BLE001 - a ruler is an improvement, never a blocker
+        logger.exception("voice cohort could not be rebuilt; the gate keeps its own scale")
+    saved = _voice_profiles_payload()
+    saved["saved_slot"] = slot
+    return saved
+
+
+def _refresh_voice_cohort(track_vector: Any, *, takes: int = 12) -> int:
+    """Rebuild the ruler from this desk's own recordings: the voices that are not his.
+
+    Every take is embedded and every window is scored against the new track. The
+    ones that sit far from it are somebody else - a neighbour, a television, the
+    room with words in it - and they are exactly the cohort a verification system
+    needs. Nothing is labelled by hand and nothing leaves the machine.
+    """
+    import audioop
+    import wave
+
+    import numpy as np
+
+    from backend.voice_cohort import IMPOSTOR_BELOW, load as load_cohort, save as save_cohort
+    from backend.voice_embed import SpeakerEmbedder, cosine, unit_vectors
+    from backend.voice_enrol import enrol_windows
+
+    path = DATA_DIR / "voice_cohort.json"
+    existing = load_cohort(path)
+    rows = [row.tolist() for row in existing] if existing.size else []
+    archives = sorted((DATA_DIR / "recordings").rglob("*.wav"))[-int(takes):]
+    if not archives:
+        return len(rows)
+    track = np.asarray(track_vector, dtype=np.float64)
+    track = track / (float(np.linalg.norm(track)) or 1.0)
+    embedder = SpeakerEmbedder()
+    added = 0
+    try:
+        for recording in archives:
+            try:
+                with wave.open(str(recording)) as handle:
+                    rate = handle.getframerate()
+                    pcm = handle.readframes(handle.getnframes())
+            except (OSError, wave.Error):
+                continue
+            if rate != LIVE_SAMPLE_RATE_HZ:
+                pcm, _ = audioop.ratecv(pcm, 2, 1, rate, LIVE_SAMPLE_RATE_HZ, None)
+            for vector in unit_vectors(embedder, enrol_windows(pcm)[:60]):
+                if cosine(vector, track) < IMPOSTOR_BELOW:
+                    rows.append(np.asarray(vector, dtype=np.float64).tolist())
+                    added += 1
+    finally:
+        embedder.close()
+    kept = save_cohort(path, rows)
+    if added:
+        logger.info("voice cohort: %s vectors, %s of them new", kept, added)
+    return kept
+
+def clear_active_voice_mask() -> None:
+    """The take ended: a claim about one recording must not outlive it."""
+    global _ACTIVE_VOICE_MASK
+    _ACTIVE_VOICE_MASK = None
+    _ACTIVE_VOICE_CLAIM[0] = None
+
+
+#: What counts as audible when the OPENING reference is being built. A fixed
+#: level, not the session's relative floor: the far speaker is exactly the
+#: voice that floor learns to call room (measured -45 dBFS while the room sat
+#: at -53), and an opening template of room is a template of nobody.
+OPENING_AUDIBLE_DBFS = -55.0
+
+
+def _opening_audible(pcm: bytes) -> bool:
+    rms, _peak = frame_levels(pcm)
+    return rms > 10.0 ** (OPENING_AUDIBLE_DBFS / 20.0)
+
+
+def recording_voice_mask() -> Optional[VoiceMask]:
+    """The gate for the recording that is starting, or ``None``.
+
+    §3.4: off is no object at all, never a filter that copies. Three
+    things have to be true for a gate to exist — a profile is enabled, the
+    net's file is beside the app, and that profile's vector is whole — and
+    if any of them is not, this returns ``None`` and the receive path is
+    the one it always was.
+
+    The embedder is built per recording rather than cached: §2.2 asks for
+    weights loaded lazily and unloaded when idle, and a recording is the
+    unit of idleness here. The session opens on the worker's first
+    judgement, off the event loop, and is dropped when the recording ends.
+    """
+    slot = VOICE_PROFILES.enabled_slot()
+    if slot is None:
+        return None
+    profile = VOICE_PROFILES.enabled()
+    if profile is None:
+        return None
+    model = default_model_path()
+    if not model.is_file():
+        logger.warning(
+            "voice-mask: slot %d is enabled but %s is not beside the app; "
+            "this recording is forwarded unmasked",
+            slot,
+            model.name,
+        )
+        return None
+    embedder = SpeakerEmbedder(model)
+    from backend.voice_mask import VERDICT_INTERVAL_MS
+
+    # The score is the z of this window's cosine to the ENROLLED VOICE against
+    # the cohort's cosines to that same track: "is this closer to my recorded
+    # voice than the average stranger is?" The track is the reference; the
+    # cohort only stops a microphone or a day from moving the line. Measured
+    # on this desk 2026-12-03 with a clean same-channel track: the owner sat
+    # at z 0.66-2.45, the other voice at -0.92..0.83 — while the earlier
+    # "opening voice of the take" rule scored a whole conversation as one
+    # voice and kept the gate open for 199 s.
+    from backend.voice_diarize import TRACK_CLOSE_Z, TRACK_OPEN_Z, TrackScorer
+
+    # Every learned track is a version of the owner's voice, so every one of
+    # them counts: a window that matches any is his. Choosing a track before
+    # the room is even heard was a guess, and a wrong guess withheld him.
+    learned = VOICE_PROFILES.profiles()
+    tracks = [(slot, entry.vector) for slot, entry in sorted(learned.items())] or [
+        (slot, profile.vector)
+    ]
+    # The mean track only. The prototypes were the identity's other versions,
+    # but a prototype from a take that held the room is a second way to say
+    # "the room is him": measured 2026-12-03, the other voice kept 73% with
+    # prototypes against 17.7% without. A clean track does not need them.
+    from backend.voice_cohort import load as load_cohort
+
+    cohort = load_cohort(DATA_DIR / "voice_cohort.json")
+    scorer = TrackScorer(embedder, tracks, cohort=cohort)
+    if cohort is not None and len(cohort):
+        open_at, close_at = TRACK_OPEN_Z, TRACK_CLOSE_Z
+    else:
+        open_at, close_at = scorer.open_margin, scorer.close_margin
+    global _ACTIVE_VOICE_MASK
+    mask = VoiceMask(
+        scorer,
+        # Every window is judged. The level test is not a skip test: a voice
+        # across the room is exactly what it calls unvoiced, and skipping those
+        # hops forwarded the other speaker's whole turn while the scorer was
+        # refusing him at 0.2-0.3 (2026-12-03).
+        voiced=lambda _hop: True,
+        open_at=open_at,
+        close_at=close_at,
+        verdict_interval_ms=VERDICT_INTERVAL_MS,
+        # No level rule. The owner's own feedback (2026-12-06) is that it made
+        # him shout louder than the room: the voiceprint is the filter, and a
+        # quiet window is judged by its z against the track, not by its level.
+        near_level_db=0.0,
+        turn_windows=1,
+    )
+    # Reachable by a press while this recording runs: "that's me" is the one
+    # fact no inference on this desk has been able to supply.
+    _ACTIVE_VOICE_MASK = mask
+    return mask
+
+
 @app.get("/api/config")
 def get_config(_auth: None = Depends(_require_api_auth)):
     # Deliberately omit config_path — we do not expose internal filesystem
@@ -9473,6 +10962,7 @@ def _normalize_save_fields(
     model: object,
     language: object,
     spoken_text: object = None,
+    transcription_error: object = None,
 ) -> _SaveFields:
     """The text fields of a recording save, normalised ONCE for both save
     routes (BM-16): the title made one header line, the rest stripped,
@@ -9481,7 +10971,12 @@ def _normalize_save_fields(
     safe_provider = str(provider or "").strip()
     return _SaveFields(
         title=_normalize_recording_title(title),
-        source_text=_placeholder_source_text(str(source_text or "").strip(), safe_transcript, safe_provider),
+        source_text=_placeholder_source_text(
+            str(source_text or "").strip(),
+            safe_transcript,
+            safe_provider,
+            str(transcription_error or ""),
+        ),
         transcript_text=safe_transcript,
         provider=safe_provider,
         model=str(model or "").strip(),
@@ -9507,6 +11002,7 @@ def save_recording(
         model=payload.get("model"),
         language=payload.get("language"),
         spoken_text=payload.get("spoken_text"),
+        transcription_error=payload.get("transcription_error"),
     )
     title, source_text, transcript_text = fields.title, fields.source_text, fields.transcript_text
     provider, model, language = fields.provider, fields.model, fields.language
@@ -9570,6 +11066,7 @@ async def _save_recording_audio_source(
     screen_session_id: str = "",
     recorded_at_ms: float = 0.0,
     spoken_text: Optional[str] = None,
+    transcription_error: str = "",
 ) -> dict[str, Any]:
     """File a recording with its audio (save-with-audio, save-from-path).
 
@@ -9604,6 +11101,7 @@ async def _save_recording_audio_source(
         model=model,
         language=language,
         spoken_text=spoken_text,
+        transcription_error=transcription_error,
     )
     safe_title, safe_source_text, safe_transcript_text = fields.title, fields.source_text, fields.transcript_text
     safe_provider, safe_model, safe_language = fields.provider, fields.model, fields.language
@@ -9821,6 +11319,7 @@ async def save_recording_with_audio(
     screen_session_id: str = Form(""),
     recorded_at_ms: str = Form(""),
     spoken_text: Optional[str] = Form(None),
+    transcription_error: str = Form(""),
 ):
     orig_name = _normalize_filename(file.filename or "recording.wav")
     return await _save_recording_audio_source(
@@ -9840,6 +11339,7 @@ async def save_recording_with_audio(
         screen_session_id=_form_text(screen_session_id, ""),
         recorded_at_ms=_form_float(recorded_at_ms),
         spoken_text=_form_default_value(spoken_text, None),
+        transcription_error=_form_text(transcription_error, ""),
     )
 
 
@@ -9897,6 +11397,7 @@ async def save_recording_from_path(
         live_session_id="",
         recorded_at_ms=_form_float((payload or {}).get("recorded_at_ms")),
         spoken_text=(payload or {}).get("spoken_text"),
+        transcription_error=str((payload or {}).get("transcription_error") or ""),
     )
     if consume_source_path and _is_backend_owned_upload_path(source_path):
         _best_effort_unlink(source_path, context="recording consumed upload source cleanup")

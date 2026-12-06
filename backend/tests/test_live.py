@@ -276,6 +276,131 @@ class LiveRecoverySpoolWriterTests(IsolatedBackendMainImportMixin, unittest.Test
         self.assertEqual(recovery["pcm_path"].read_bytes(), frame * 2)
 
 
+class SoloRecoverySpoolTests(IsolatedBackendMainImportMixin, unittest.TestCase):
+    """Solo's repair pass must decode the gate's output, not the room.
+
+    The archive spool is deliberately unfiltered (§1.2): it is what a
+    crash promotes to a take, and what the owner keeps. The recovery pass
+    used to read it too, so every refused window came back into the
+    transcript through the one path nobody had looked at — measured
+    2026-12-03 on an 11 s take that the gate forwarded 57% masked.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self._recoveries = []
+
+    def tearDown(self):
+        # The mixin removes the temp data dir in its own tearDown; addCleanup
+        # runs after that, which on Windows leaves the spool unremovable.
+        for recovery in self._recoveries:
+            handle = recovery.get("pcm_file")
+            if handle is not None and not handle.closed:
+                try:
+                    handle.close()
+                except OSError:
+                    pass
+        super().tearDown()
+
+    def _open(self):
+        from datetime import datetime
+
+        self.main.LIVE_RECOVERY_DIR.mkdir(parents=True, exist_ok=True)
+        recovery = self.main._open_live_recovery(
+            session_id="solo01",
+            started_at=datetime(2026, 12, 3, 12, 0, 0),
+            provider="deepgram",
+            model="nova-3",
+            language="auto",
+            archive_dir="",
+            recording_collection="live",
+        )
+        self._recoveries.append(recovery)
+        return recovery
+
+    def test_the_forwarded_copy_is_a_separate_file(self):
+        recovery = self._open()
+        spool = self.main._open_solo_spool(recovery)
+        self.assertIsNotNone(spool)
+        self.assertNotEqual(spool["path"], recovery["pcm_path"])
+        self.assertFalse(str(spool["path"]).endswith(".pcm16"))
+        self.main._close_solo_spool(spool)
+        self.main._discard_solo_spool(spool)
+        self.assertFalse(spool["path"].exists())
+
+    def test_it_reads_the_gated_bytes_and_never_the_raw_spool(self):
+        recovery = self._open()
+        raw = b"\x09\x00" * 1600  # the room
+        forwarded = b"\x05\x00" * 1600  # what the gate allowed
+        spool = self.main._open_solo_spool(recovery)
+        self.main._record_recovery_chunk(recovery, raw)
+        self.main._record_solo_chunk(spool, forwarded)
+        self.main._close_solo_spool(spool)
+        self.assertEqual(self.main._solo_spool_bytes(spool), forwarded)
+        self.assertEqual(self.main._recovery_spool_bytes(recovery), raw)
+
+    def test_a_missing_forwarded_copy_is_no_audio_not_the_room(self):
+        self.assertEqual(self.main._solo_spool_bytes(None), b"")
+        recovery = self._open()
+        self.main._record_recovery_chunk(recovery, b"\x09\x00" * 1600)
+        self.assertEqual(
+            self.main._solo_spool_bytes(self.main._solo_spool_for_recovery(recovery)),
+            b"",
+        )
+
+    def test_the_repair_pass_is_handed_the_forwarded_reader(self):
+        recovery = self._open()
+        forwarded = b"\x05\x00" * 1600
+        spool = self.main._open_solo_spool(recovery)
+        self.main._record_recovery_chunk(recovery, b"\x09\x00" * 1600)
+        self.main._record_solo_chunk(spool, forwarded)
+        self.main._close_solo_spool(spool)
+
+        seen = {}
+
+        async def fake_run_recovery(**kwargs):
+            seen["pcm"] = kwargs["pcm"]()
+            return kwargs["payload"]
+
+        with mock.patch.object(self.main, "run_recovery", fake_run_recovery):
+            out = asyncio.run(
+                self.main._apply_live_recovery(
+                    payload={"text": "x"},
+                    session=None,
+                    recovery=recovery,
+                    cfg=object(),
+                    api_key="test-key",
+                    solo_spool=spool,
+                    solo_gate=True,
+                )
+            )
+        self.assertEqual(out, {"text": "x"})
+        self.assertEqual(seen["pcm"], forwarded)
+
+    def test_without_a_gate_the_archive_spool_is_still_read(self):
+        recovery = self._open()
+        raw = b"\x09\x00" * 1600
+        self.main._record_recovery_chunk(recovery, raw)
+
+        seen = {}
+
+        async def fake_run_recovery(**kwargs):
+            seen["pcm"] = kwargs["pcm"]()
+            return kwargs["payload"]
+
+        with mock.patch.object(self.main, "run_recovery", fake_run_recovery):
+            asyncio.run(
+                self.main._apply_live_recovery(
+                    payload={"text": "x"},
+                    session=None,
+                    recovery=recovery,
+                    cfg=object(),
+                    api_key="test-key",
+                )
+            )
+        self.assertEqual(seen["pcm"], raw)
+
+
 class EnvIntParserTests(IsolatedBackendMainImportMixin, unittest.TestCase):
     """BE-22: one integer-env parser for the backend, shared by main."""
 
