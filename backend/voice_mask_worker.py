@@ -60,10 +60,9 @@ import logging
 import threading
 from collections import deque
 from dataclasses import dataclass
-from typing import Callable, Deque, List, Optional
+from typing import Any, Callable, Deque, List, Optional
 
 from backend.audio_constants import LIVE_PCM_BYTES_PER_SEC
-from backend.voice_mask import VoiceMask
 
 logger = logging.getLogger(__name__)
 
@@ -83,22 +82,9 @@ class MaskState:
     withheld_sec: float
     degraded: bool = False
     final: bool = False
-    #: The last cosine the gate judged with, or ``None`` before any verdict.
-    #: Reported so a live meter can show the number the decision was made on
-    #: instead of a spectrum the decision never reads.
-    score: Optional[float] = None
-    #: The take carried no reliable identity: nothing was withheld on a guess.
-    unverified: bool = False
-    #: How many seconds of this take the gate has been handed so far: the press
-    #: that claims a voice needs a couple of them, and the button says how many.
+    #: Seconds of this take the gate has been handed: the press that claims a
+    #: voice needs a couple of them, and the button says how many.
     heard_sec: float = 0.0
-    #: Score against each learned track by slot, for the card to light rows.
-    tracks: tuple[tuple[int, float], ...] = ()
-    #: The pair the gate is judged by, carried with the score so a meter draws
-    #: the lines where they really are - a tuned profile and a derived one are
-    #: not the same pair, and the pane must not guess which one it is showing.
-    open_at: float = 0.0
-    close_at: float = 0.0
 
 
 #: How often a standing refusal re-reports while it lasts, in bytes of
@@ -135,7 +121,7 @@ class MaskWorker:
 
     def __init__(
         self,
-        mask: VoiceMask,
+        mask: Any,
         emit: Callable[[bytes], None],
         *,
         loop: Optional[asyncio.AbstractEventLoop] = None,
@@ -279,7 +265,7 @@ class MaskWorker:
             return self._pending_bytes
 
     @property
-    def mask(self) -> VoiceMask:
+    def mask(self) -> Any:
         """The gate itself — read-only diagnostics, never the loop's path."""
         return self._mask
 
@@ -336,16 +322,7 @@ class MaskWorker:
             withheld_sec=round(self._mask.withheld_bytes / LIVE_PCM_BYTES_PER_SEC, 3),
             degraded=self._degraded,
             final=final,
-            score=(
-                None
-                if self._mask.verdict is None
-                else round(float(self._mask.verdict), 4)
-            ),
-            open_at=round(float(self._mask.open_at), 4),
-            close_at=round(float(self._mask.close_at), 4),
-            unverified=bool(getattr(self._mask, "unverified", False)),
             heard_sec=round(float(self._mask.heard_seconds()), 1),
-            tracks=tuple(sorted(self._mask.track_scores.items())),
         )
 
     def _note_state(self) -> None:
@@ -365,16 +342,9 @@ class MaskWorker:
             snapshot.state,
             self._mask.withheld_bytes // REPORT_EVERY_BYTES,
             snapshot.degraded,
-            # The score joins the key because a live meter shows the number the
-            # decision was made on, and a verdict that lands in the same state
-            # (the owner's voice moving inside "open") is still news to it.
-            # Rounded to two decimals here, not at the wire: a score that
-            # wobbles in the third decimal is the model breathing, not news.
-            None if snapshot.score is None else round(snapshot.score, 2),
             # The seconds the gate has been handed, so a press that counts them
             # hears from it once a second even while the room says nothing.
             int(snapshot.heard_sec),
-            bool(snapshot.unverified),
         )
         with self._out_lock:
             if key == self._reported:

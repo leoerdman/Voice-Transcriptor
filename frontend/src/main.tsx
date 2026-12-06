@@ -263,39 +263,17 @@ import {
   type VoiceProfilesStatus,
 } from "./voice-profiles-section";
 import {
-  concatSamples,
-  int16FromFloat,
-  resampleTo16k,
-} from "./enrol-audio";
-import {
   parseVoiceMaskMessage,
-  voiceMaskCaughtNames,
-  voiceMaskCaughtText,
   voiceMaskNoteText,
   type VoiceMaskState,
 } from "./voice-mask-note";
 import { liveSourceNote } from "./live-source-note";
 import {
   SPECTRUM_BARS,
-  meterCaption,
   meterIsQuiet,
-  meterZone,
-  scorePosition,
   spectrumBars,
   spectrumEdges,
-  type MeterState,
 } from "./live-meter";
-import {
-  clampClose,
-  clampOpen,
-  normalizeTuneData,
-  tuneBarHeight,
-  tuneDecisions,
-  tuneSummary,
-  tuneSummaryText,
-  type TuneData,
-  type TuneWindow,
-} from "./voice-tune";
 import {
   SOLO_INVITE_TEXT,
   readSoloInviteDismissed,
@@ -3845,7 +3823,8 @@ function setStatusScoped(scopeToken: string, st: string, kind?: StatusKind): voi
  * cannot drift out of step with a recording the hotkey started.
  */
 /**
- * The claim button: offered while a take runs with Solo on, and only then.
+ * The claim button: offered while a take runs and the extraction models exist,
+ * Solo on or not - a first voice is made by this press.
  *
  * It sits beside Record rather than in the live preview, because the preview
  * is switched off in ordinary use and a button inside it is a button nobody
@@ -3861,7 +3840,7 @@ function paintClaimButton(): void {
   const button = document.getElementById("voiceClaimBtn") as HTMLButtonElement | null;
   if (!button) return;
   const heard = claimTakeStartedAt > 0 ? (Date.now() - claimTakeStartedAt) / 1000 : 0;
-  button.hidden = !(isRecording && voiceProfilesStatus.enabledSlot !== null);
+  button.hidden = !(isRecording && voiceProfilesStatus.modelAvailable);
   if (button.hidden) {
     button.disabled = false;
     button.textContent = "That is me — keep my voice";
@@ -3883,7 +3862,7 @@ function paintClaimButton(): void {
 }
 
 function syncClaimButton(): void {
-  if (isRecording && voiceProfilesStatus.enabledSlot !== null) {
+  if (isRecording && voiceProfilesStatus.modelAvailable) {
     if (!claimInFlight && !claimSettled) {
       if (claimTakeStartedAt === 0) claimTakeStartedAt = Date.now();
       if (claimTicker === 0) {
@@ -4285,19 +4264,6 @@ async function apiPost<T>(
 }
 
 
-/**
- * Post a body that is not JSON: the live tuner sends raw PCM16, which is
- * the one shape the scoring route takes and no encoder belongs in front of it.
- */
-async function apiPostBinary<T>(url: string, body: Blob): Promise<T> {
-  const r = await fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/octet-stream", ...authHeaders() },
-    body,
-  });
-  if (!r.ok) throw new Error(await parseError(r));
-  return (await r.json()) as T;
-}
 async function apiPut<T>(
   url: string,
   body: unknown,
@@ -8592,18 +8558,6 @@ function renderVoiceMask(): void {
     toggle.append(caption, input);
     item.append(copy, toggle);
 
-    // The tuner's door: a filled slot can be dragged against a real take.
-    const tune = document.createElement("button");
-    tune.type = "button";
-    tune.className = "btn btn-sm voice-slot-tune";
-    tune.textContent = "Tune";
-    tune.disabled = voiceProfilesBusy;
-    tune.setAttribute("aria-label", `Tune thresholds for ${row.label} against a recording`);
-    tune.addEventListener("click", () => {
-      void openVoiceTune(row.slot);
-    });
-    item.append(tune);
-
     if (!row.empty) {
       const forget = document.createElement("button");
       forget.type = "button";
@@ -8663,361 +8617,11 @@ async function refreshVoiceProfiles(): Promise<void> {
   renderVoiceMask();
 }
 
-// ---- The tuner -------------------------------------------------------------
-//
-// "Which of these parameters work" stopped being a question for the chat and
-// became a picture: one take scored window by window, the two thresholds drawn
-// over it, the owner dragging until the strip shows their voice kept and the
-// other one withheld. The numbers are the gate's own; the module that reads
-// them is pure and unit-tested (./voice-tune).
-
-// ---- The live tuner --------------------------------------------------------
-//
-// The first version opened old recordings. That asked the owner to pick a take
-// from a list he could not name, to answer a question about his own microphone
-// — and he said so, plainly. So the tuner listens instead: the browser sends
-// what it hears, the backend scores every two-second window as it lands, and a
-// bar appears while the voice is still in the room.
-//
-// The two lines are similarity to the voice's own profile, never loudness:
-// `open` is how close a window must be to let it through, `close` is how far it
-// must fall to shut. Loudness has its own rule (the level learned with the
-// profile) and it is already inside the bars as the grey ones.
-
-let voiceTuneSlot: number | null = null;
-let voiceTuneToken: string | null = null;
-let voiceTuneData: TuneData | null = null;
-/** Bars are a feed, not a take: the strip keeps the newest, drops the oldest. */
-let voiceTuneBars: TuneWindow[] = [];
-// What the strip holds: six seconds at a quarter-second hop. Enough to see a
-// handover, short enough that the newest word is at the right edge.
-const VOICE_TUNE_MAX_BARS = 48;
-
-let tuneStream: MediaStream | null = null;
-let tuneCtx: AudioContext | null = null;
-let tuneNode: ScriptProcessorNode | null = null;
-let tuneSource: MediaStreamAudioSourceNode | null = null;
-let tuneSink: GainNode | null = null;
-let tunePending: Float32Array[] = [];
-let tunePumpTimer = 0;
-
-function tuneStripNodes(): HTMLElement[] {
-  const strip = $("voiceTuneStrip");
-  const bars = Array.from(strip.querySelectorAll<HTMLElement>(".voice-tune-bar"));
-  return bars;
-}
-
-/**
- * The strip, the lines and the two sentences.
- *
- * Two facts the first version got wrong and the owner said so about: the bars
- * accumulate forever (a feed, not a take — the newest matters), and the level
- * rule colours every bar grey before the sliders ever matter. So the strip now
- * keeps a window of recent audio and scrolls, and the level rule is a switch
- * that can be turned off to see what the score alone says.
- */
-function paintVoiceTune(): void {
-  const data = voiceTuneData;
-  if (data === null || voiceTuneSlot === null) return;
-  const open = clampOpen(data.open_at);
-  const close = clampClose(data.close_at, open);
-
-  const openSlider = $("voiceTuneOpen") as HTMLInputElement;
-  const closeSlider = $("voiceTuneClose") as HTMLInputElement;
-  openSlider.value = String(open);
-  closeSlider.value = String(close);
-  $("voiceTuneOpenVal").textContent = open.toFixed(3);
-  $("voiceTuneCloseVal").textContent = close.toFixed(3);
-
-  const levelOn = ($("voiceTuneLevelRule") as HTMLInputElement).checked;
-  const shown = voiceTuneBars.slice(-VOICE_TUNE_MAX_BARS);
-  const strip = $("voiceTuneStrip");
-  // Fixed-width bars, newest at the right: a strip that shrinks its own bars
-  // to fit is a strip that answers "how long have I been talking" instead of
-  // "what is happening now".
-  let bars = tuneStripNodes();
-  if (bars.length !== shown.length) {
-    strip.textContent = "";
-    bars = shown.map(() => {
-      const bar = document.createElement("span");
-      bar.className = "voice-tune-bar";
-      strip.appendChild(bar);
-      return bar;
-    });
-  }
-  const decisions = tuneDecisions(
-    shown.map((w) => ({ ...w, far: levelOn && w.far })),
-    open,
-    close,
-  );
-  shown.forEach((win, index) => {
-    const bar = bars[index];
-    bar.className = `voice-tune-bar is-${decisions[index]}`;
-    bar.style.height = `${Math.max(4, tuneBarHeight(win.score))}%`;
-    bar.title = `score ${win.score.toFixed(3)} · ${win.level_db.toFixed(1)} dB`;
-  });
-  strip.querySelectorAll(".voice-tune-line").forEach((line) => line.remove());
-  const openLine = document.createElement("span");
-  openLine.className = "voice-tune-line is-open";
-  openLine.style.bottom = `${tuneBarHeight(open)}%`;
-  const closeLine = document.createElement("span");
-  closeLine.className = "voice-tune-line is-close";
-  closeLine.style.bottom = `${tuneBarHeight(close)}%`;
-  strip.append(openLine, closeLine);
-  strip.scrollLeft = strip.scrollWidth;
-
-  if (data.level_db !== 0) {
-    $("voiceTuneLevelText").textContent =
-      `Withhold anything quieter than ${(data.level_db - 12).toFixed(0)} dB ` +
-      `(the voice was learned at ${data.level_db.toFixed(0)} dB)`;
-  }
-  // "This take has no window Solo could score" was written for a recording
-  // and reads as a fault here, where nothing has been heard yet on purpose.
-  $("voiceTuneSummary").textContent =
-    shown.length === 0
-      ? `Nothing heard yet — press Start listening. The lines sit at ${open.toFixed(3)} / ${close.toFixed(3)}.`
-      : tuneSummaryText(
-          tuneSummary(
-            shown.map((w) => ({ ...w, far: levelOn && w.far })),
-            open,
-            close,
-          ),
-        );
-}
-
-/** dBFS of a float buffer, the number the level rule compares. */
-function levelDbOf(samples: Float32Array): number {
-  let sum = 0;
-  for (let i = 0; i < samples.length; i += 1) sum += samples[i] * samples[i];
-  const rms = samples.length > 0 ? Math.sqrt(sum / samples.length) : 0;
-  return rms > 0 ? 20 * Math.log10(rms) : 0;
-}
-
-/** The microphone's own loudness, once per pump — the instant half of the meter. */
-function paintVoiceTuneNow(levelDb: number, score: number | null): void {
-  const level = Number.isFinite(levelDb) && levelDb !== 0 ? `${levelDb.toFixed(0)} dB` : "silent";
-  const heard = score === null ? "first window in a moment" : `last window scored ${score.toFixed(3)}`;
-  $("voiceTuneNow").textContent = `Microphone now: ${level} · ${heard}.`;
-}
-async function startVoiceTune(): Promise<void> {
-  if (voiceTuneSlot === null || voiceTuneToken !== null) return;
-  renderVoiceMask();
-  try {
-    const raw = await apiPost<unknown>(`/api/voice/profiles/${voiceTuneSlot}/tune-live`, {});
-    const data = normalizeTuneData({ ...(raw as object), windows: [] });
-    if (data === null) throw new Error("the backend did not open a listening session");
-    voiceTuneData = data;
-    voiceTuneToken = String((raw as { token?: string }).token || "");
-    if (!voiceTuneToken) throw new Error("the backend returned no session token");
-
-    // Same channel as the recorder: a tuner that heard the microphone through
-    // different processing than the gate does would be tuning a signal nobody
-    // will ever score.
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: { ...DICTATION_AUDIO_PROCESSING } });
-    const ctx = new AudioContext();
-    await ctx.resume();
-    const source = ctx.createMediaStreamSource(stream);
-    // 4096 frames is ~85 ms: the backend joins these into 2 s windows itself,
-    // so this only has to hand audio over without any gaps.
-    const node = ctx.createScriptProcessor(4096, 1, 1);
-    node.onaudioprocess = (event) => {
-      if (voiceTuneToken === null) return;
-      tunePending.push(new Float32Array(event.inputBuffer.getChannelData(0)));
-    };
-    const sink = ctx.createGain();
-    sink.gain.value = 0;
-    source.connect(node);
-    node.connect(sink);
-    sink.connect(ctx.destination);
-
-    tuneStream = stream;
-    tuneCtx = ctx;
-    tuneNode = node;
-    tuneSource = source;
-    tuneSink = sink;
-    voiceTuneBars = [];
-    $("voiceTuneStart").hidden = true;
-    $("voiceTuneStop").hidden = false;
-    $("voiceTuneHint").textContent = "Listening. Speak, then move the lines.";
-    paintVoiceTune();
-    // Every 500 ms is the backend's hop: a feed shorter than that would leave
-    // the score moving in steps nobody could tune against.
-    tunePumpTimer = window.setInterval(() => {
-      void pumpVoiceTune();
-    }, 250);
-  } catch (e) {
-    setVoiceProfilesError(sanitizeUiErrorMessage(e, "Could not open the microphone for tuning."));
-    await stopVoiceTune();
-  } finally {
-    renderVoiceMask();
-  }
-}
-
-async function pumpVoiceTune(): Promise<void> {
-  const token = voiceTuneToken;
-  const ctx = tuneCtx;
-  if (token === null || ctx === null || tunePending.length === 0) return;
-  const chunks = tunePending;
-  tunePending = [];
-  const raw16k = resampleTo16k(concatSamples(chunks), ctx.sampleRate);
-  const pcm = int16FromFloat(raw16k);
-  if (pcm.length === 0) return;
-  // Instant half of the meter: what the microphone hears right now, before
-  // any window is long enough to be scored.
-  paintVoiceTuneNow(
-    levelDbOf(raw16k),
-    voiceTuneBars.length > 0 ? voiceTuneBars[voiceTuneBars.length - 1].score : null,
-  );
-  try {
-    const answer = await apiPostBinary<{ windows?: Array<Record<string, unknown>> }>(
-      `/api/voice/tune-live/${token}/feed`,
-      new Blob([new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength) as BlobPart], { type: "application/octet-stream" }),
-    );
-    for (const raw of answer.windows || []) {
-      const win = normalizeTuneData({ slot: 1, windows: [raw] })?.windows[0];
-      if (win) voiceTuneBars.push(win);
-    }
-    if (voiceTuneBars.length > VOICE_TUNE_MAX_BARS) {
-      voiceTuneBars = voiceTuneBars.slice(-VOICE_TUNE_MAX_BARS);
-    }
-    paintVoiceTune();
-  } catch (e) {
-    // A session the backend has already swept is not a reason to keep a
-    // dead microphone open.
-    console.debug("voice tune feed failed", e);
-    await stopVoiceTune();
-  }
-}
-
-async function stopVoiceTune(): Promise<void> {
-  if (tunePumpTimer) {
-    window.clearInterval(tunePumpTimer);
-    tunePumpTimer = 0;
-  }
-  if (tuneNode) {
-    tuneNode.onaudioprocess = null;
-    try { tuneNode.disconnect(); } catch { /* already gone */ }
-  }
-  try { tuneSource?.disconnect(); } catch { /* already gone */ }
-  try { tuneSink?.disconnect(); } catch { /* already gone */ }
-  tuneNode = null;
-  tuneSource = null;
-  tuneSink = null;
-  tunePending = [];
-  for (const track of tuneStream?.getTracks() || []) track.stop();
-  tuneStream = null;
-  const ctx = tuneCtx;
-  tuneCtx = null;
-  if (ctx) void ctx.close().catch(() => undefined);
-  const token = voiceTuneToken;
-  voiceTuneToken = null;
-  if (token) {
-    try {
-      await apiDelete(`/api/voice/tune-live/${token}`);
-    } catch { /* the session expires on its own */ }
-  }
-  $("voiceTuneStart").hidden = false;
-  $("voiceTuneStop").hidden = true;
-  $("voiceTuneHint").textContent = "Move the lines while you speak.";
-}
-
-async function openVoiceTune(slot: number): Promise<void> {
-  await stopVoiceTune();
-  voiceTuneSlot = slot;
-  voiceTuneBars = [];
-  $("voiceTune").hidden = false;
-  $("voiceTuneSummary").textContent = "Press Start listening, then speak.";
-  // The pair shown before the first word is the one the gate is using now.
-  const status = voiceProfilesStatus.slots.find((s) => s?.slot === slot) || null;
-  voiceTuneData = {
-    slot,
-    name: status?.name || "",
-    recording: "",
-    self_floor: 0,
-    level_db: 0,
-    open_at: status ? status.openAt : 0.5,
-    close_at: status ? status.closeAt : 0.42,
-    tuned: false,
-    windows: [],
-  };
-  paintVoiceTune();
-}
-
-async function saveVoiceTune(pair: { open_at: number; close_at: number }): Promise<void> {
-  if (voiceTuneSlot === null) return;
-  const slot = voiceTuneSlot;
-  voiceProfilesBusy = true;
-  renderVoiceMask();
-  try {
-    await apiPost(`/api/voice/profiles/${slot}/thresholds`, pair);
-    setStatus(
-      pair.open_at > 0
-        ? `Solo will open at ${pair.open_at.toFixed(3)} and close at ${pair.close_at.toFixed(3)} for this voice.`
-        : "Solo is back to the measured thresholds for this voice.",
-      "done",
-    );
-  } catch (e) {
-    setStatus(sanitizeUiErrorMessage(e, "Could not save the thresholds."), "error");
-  } finally {
-    voiceProfilesBusy = false;
-    await refreshVoiceProfiles();
-  }
-}
-
-function wireVoiceTune(): void {
-  const openSlider = $("voiceTuneOpen") as HTMLInputElement;
-  const closeSlider = $("voiceTuneClose") as HTMLInputElement;
-  openSlider.addEventListener("input", () => {
-    if (voiceTuneData === null) return;
-    const open = clampOpen(Number(openSlider.value));
-    voiceTuneData.open_at = open;
-    voiceTuneData.close_at = clampClose(voiceTuneData.close_at, open);
-    voiceTuneData.tuned = true;
-    paintVoiceTune();
-  });
-  closeSlider.addEventListener("input", () => {
-    if (voiceTuneData === null) return;
-    voiceTuneData.close_at = clampClose(Number(closeSlider.value), voiceTuneData.open_at);
-    voiceTuneData.tuned = true;
-    paintVoiceTune();
-  });
-  $("voiceTuneStart").addEventListener("click", () => {
-    void startVoiceTune();
-  });
-  $("voiceTuneStop").addEventListener("click", () => {
-    void stopVoiceTune();
-  });
-  // Turning the level rule off is how the owner sees what the score alone
-  // says: the grey bars are the rule, not a verdict about his voice.
-  $("voiceTuneLevelRule").addEventListener("change", () => {
-    paintVoiceTune();
-  });
-  $("voiceTuneSave").addEventListener("click", () => {
-    if (voiceTuneData === null) return;
-    void saveVoiceTune({
-      open_at: clampOpen(voiceTuneData.open_at),
-      close_at: clampClose(voiceTuneData.close_at, voiceTuneData.open_at),
-    });
-  });
-  $("voiceTuneReset").addEventListener("click", () => {
-    void saveVoiceTune({ open_at: 0, close_at: 0 });
-  });
-
-}
-
 // ---- The live meter, while a recording runs --------------------------------
 //
-// Two rows, two questions. The spectrum is what the microphone hears — every
-// voice in the room — and it decides nothing; the needle is the cosine Solo
-// actually computed, drawn between the two lines it is judged by.
+// The spectrum is what the microphone hears — every voice in the room — and
+// it decides nothing; what Solo withheld is the line of state under the pane.
 
-let meterState: MeterState = {
-  score: null,
-  openAt: 0,
-  closeAt: 0,
-  state: "idle",
-  withheldSec: 0,
-};
 let meterAnalyser: AnalyserNode | null = null;
 let meterSource: MediaStreamAudioSourceNode | null = null;
 let meterFrame = 0;
@@ -9036,17 +8640,6 @@ function meterBarNodes(): HTMLElement[] {
     }
   }
   return meterBars;
-}
-
-/** Paint the needle, the two lines and the sentence — the decision row. */
-function paintMeterJudge(): void {
-  $("liveMeterOpenLine").style.left = `${scorePosition(meterState.openAt) * 100}%`;
-  $("liveMeterCloseLine").style.left = `${scorePosition(meterState.closeAt) * 100}%`;
-  const needle = $("liveMeterNeedle");
-  needle.hidden = meterState.score === null;
-  needle.style.left = `${scorePosition(meterState.score) * 100}%`;
-  $("liveMeterTrack").className = `live-meter-track is-${meterZone(meterState)}`;
-  $("liveMeterCaption").textContent = meterCaption(meterState);
 }
 
 function paintMeterSpectrum(): void {
@@ -9090,8 +8683,6 @@ function startLiveMeter(ctx: AudioContext, stream: MediaStream): void {
     meterBins = new Float32Array(analyser.frequencyBinCount);
     meterEdges = spectrumEdges(ctx.sampleRate, analyser.frequencyBinCount);
     meterBarNodes();
-    meterState = { score: null, openAt: 0, closeAt: 0, state: "idle", withheldSec: 0 };
-    paintMeterJudge();
     $("liveMeter").hidden = false;
     // The claim button only means something while a gate is judging.
     // Shown from the first second of a take, not from the first verdict:
@@ -12677,8 +12268,6 @@ function syncLiveOutputFromState(): void {
 let liveVoiceMaskState: VoiceMaskState | null = null;
 // Said once per recording: a toast on every frame would be noise.
 let soloFailureShown = false;
-// Said once per recording: an unidentifiable take is an error, not a verdict.
-let soloUnverifiedShown = false;
 
 /**
  * Draw §5.3's line of state.
@@ -12694,20 +12283,11 @@ function applyVoiceMaskNote(): void {
   const el = $("voiceMaskNote");
   const state = liveVoiceMaskState;
   const withheld = state ? voiceMaskNoteText(state) : "";
-  const caught = state ? voiceMaskCaughtText(trackNamesFor(state)) : "";
-  const text = [caught, withheld].filter((part) => part !== "").join(" ");
+  const text = withheld;
   if (el.textContent !== text) {
     el.textContent = text;
   }
   el.hidden = text === "";
-}
-
-/** The names of the tracks whose score passed the open threshold. */
-function trackNamesFor(state: VoiceMaskState): string[] {
-  return voiceMaskCaughtNames(
-    state,
-    (slot) => voiceProfilesStatus.slots.find((entry) => entry?.slot === slot)?.name ?? "",
-  );
 }
 
 function resetVoiceMaskNote(): void {
@@ -13475,28 +13055,12 @@ async function prepareLiveSession(startAttemptSeq: number): Promise<LiveStartSes
         if (isActiveSession) {
           liveVoiceMaskState = msg;
           applyVoiceMaskNote();
-          const firing = new Set<number>(
-            (msg.tracks || [])
-              .filter((track) => Number(track.score) >= Number(msg.openAt ?? 0.5))
-              .map((track) => Number(track.slot)),
-          );
-          document.querySelectorAll<HTMLElement>(".voice-slot").forEach((row) => {
-            row.classList.toggle("is-firing", firing.has(Number(row.dataset.slot)));
-          });
           // The press counts its own seconds (paintClaimButton): the gate's
           // heardSec stops at its ten-second ring, and writing it here made
           // the button jump backwards on a longer take.
           // A failure of the gate is said out loud, once per recording: the
-          // pane line alone reads as "a stranger was withheld", and this is
-          // the opposite - Solo stopped and the take is untouched.
-          if (msg.unverified && !soloUnverifiedShown) {
-            soloUnverifiedShown = true;
-            setStatus(
-              "Solo could not identify your voice in this recording - nothing was withheld, " +
-                "so treat it as unverified. Press That is me, or record somewhere quieter.",
-              "error",
-            );
-          }
+          // pane line alone reads as "a stranger was withheld", and a gate that
+          // fell behind is the opposite - Solo stopped and the take is untouched.
           if (msg.degraded && !soloFailureShown) {
             soloFailureShown = true;
             setStatus(
@@ -17978,14 +17542,13 @@ function renderUploadResultPane(): void {
 
 setupUploadView();
 
-// Solo: the knob, the tuner and the claim all read the store, so it is
+// Solo: the knob and the claim both read the store, so it is
 // read at boot as well as on every visit to Settings. The read waits for
 // the boot sequence, which is where this page is given its API token -
 // asked any earlier it answers 401 and paints "could not read".
 void recordingsBootstrapRun.then(() => {
   void refreshVoiceProfiles();
 });
-wireVoiceTune();
 $("voiceClaimBtn").addEventListener("click", () => {
   void claimVoice();
 });

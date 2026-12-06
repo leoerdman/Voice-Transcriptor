@@ -27,7 +27,7 @@ from unittest import mock
 
 from backend.tests.test_deepgram_send_queue import _FakeUpstream, _FakeWebSocket
 from backend.tests.test_live import IsolatedBackendMainImportMixin
-from backend.voice_mask import VoiceMask
+from backend.tests.test_voice_mask_worker import FakeGate
 
 HOP = 1600  # one 50 ms write of 16 kHz mono PCM16
 
@@ -74,7 +74,7 @@ class VoiceMaskFrameTests(IsolatedBackendMainImportMixin, unittest.IsolatedAsync
         return [m for m in ws.sent if m.get("type") == kind]
 
     async def test_a_refusal_reaches_the_pane_before_the_envelope(self):
-        ws = await self._play(VoiceMask(lambda _w: 0.0))
+        ws = await self._play(FakeGate(refuse=True))
         reports = self._frames_of(ws, "voice-mask")
         self.assertTrue(reports, "a refused recording must be drawn, not silent")
 
@@ -96,7 +96,7 @@ class VoiceMaskFrameTests(IsolatedBackendMainImportMixin, unittest.IsolatedAsync
         # stream, so the honest total is around 4 s — and the assertion
         # is one-sided because the last window's release depends on where
         # the flush lands.
-        ws = await self._play(VoiceMask(lambda _w: 0.0))
+        ws = await self._play(FakeGate(refuse=True))
         final = [r for r in self._frames_of(ws, "voice-mask") if r["final"]][0]
         self.assertGreater(final["withheldSec"], 3.0)
         self.assertLessEqual(final["withheldSec"], 5.0)
@@ -113,7 +113,7 @@ class VoiceMaskFrameTests(IsolatedBackendMainImportMixin, unittest.IsolatedAsync
         # The pane draws nothing when the total is zero — but it can only
         # draw that conclusion from a report, so the backend must send
         # one. A missing frame would be indistinguishable from "mask off".
-        ws = await self._play(VoiceMask(lambda _w: 1.0))
+        ws = await self._play(FakeGate())
         reports = self._frames_of(ws, "voice-mask")
         self.assertTrue(reports)
         final = [r for r in reports if r["final"]][0]

@@ -66,16 +66,14 @@ backend/
 ├── recording_names.py         # recording file-name SSOT: `YYYYMMDD-HHMMSS[-xxxx]` from the recording's local time; recognises legacy `<timestamp>__<title>` stems
 ├── screen_sessions.py         # screen-mode screenshots SSOT: staging → `<stem>.screens` beside the recording, serving, orphan sweep (retention shares the audio rule)
 ├── live_envelope.py           # the `final` WebSocket envelope: one shape, one constructor
-├── voice_mask.py              # target-speaker gate: a refused window is zeroed in the forwarded copy, never a byte fewer
+├── voice_extract.py           # Solo: PS4 target-speaker extraction in blocks; the owner's voice comes out, the byte count never moves
 ├── voice_mask_worker.py       # that gate on one thread: submit never waits, close flushes, order and byte count kept
-├── voice_embed.py             # the net behind that gate: 80-dim fbank, one ONNX file, a cosine — no new dependency
-├── voice_profiles.py          # three slots of vectors on disk, one of them switched on; a fourth is refused
-├── voice_enrol.py             # a six-second capture becomes one of those vectors: cut, thinned, voiced-only, averaged
+├── voice_profiles.py          # seven slots of {name, PS4 embedding, capture WAV} on disk, one of them switched on
 ├── async_tasks.py             # ending started asyncio tasks without ending the awaiting coroutine (one owner of the pattern)
 ├── http_retry.py              # remote request retry handling
 ├── jobs.py                    # in-memory job store and cancellation
 ├── storage.py                 # atomic write helpers
-├── tools/                     # operator scripts (not imported by the app), e.g. deepgram_live_ab.py A/B tool
+├── tools/                     # operator scripts (not imported by the app), e.g. deepgram_live_ab.py A/B tool, export_tse_onnx.py (PS4 -> models/*.onnx)
 └── tests/                     # backend unit/regression tests
 ```
 

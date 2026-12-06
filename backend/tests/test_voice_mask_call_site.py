@@ -11,55 +11,9 @@ exists at all, what it reports, and where in the receive loop it sits.
 from __future__ import annotations
 
 import re
-import tempfile
 import unittest
 from pathlib import Path
-from unittest import mock
 
-from backend.tests.test_live import IsolatedBackendMainImportMixin
-from backend.voice_mask import VoiceMask
-
-
-def unit_vector(dim: int = 192) -> list[float]:
-    return [0.0] * (dim - 1) + [1.0]
-
-
-class RecordingGateTests(IsolatedBackendMainImportMixin, unittest.TestCase):
-    def _store(self):
-        return self.main.VOICE_PROFILES
-
-    def test_off_is_no_object_at_all(self):
-        # Nothing enabled, so nothing is built: the receive loop keeps
-        # calling ``_offer_pcm`` and never allocates a gate (§6.4's "no
-        # object to switch").
-        self.assertIsNone(self._store().enabled_slot())
-        self.assertIsNone(self.main.recording_voice_mask())
-
-    def test_a_missing_file_turns_the_switch_into_nothing(self):
-        # §6.2: whether the weights ship is the owner's decision, so a
-        # store that names an owner and an install that has no file must
-        # still record — unmasked, and loudly, never refused.
-        self._store().save(1, "me", unit_vector())
-        self._store().set_enabled(1)
-        with mock.patch.object(
-            self.main, "default_model_path", return_value=Path("no-such.onnx")
-        ):
-            with self.assertLogs("backend.main", level="WARNING") as logs:
-                self.assertIsNone(self.main.recording_voice_mask())
-        self.assertIn("unmasked", " ".join(logs.output))
-
-    def test_an_owner_and_a_file_make_one_gate(self):
-        self._store().save(3, "me", unit_vector())
-        self._store().set_enabled(3)
-        with tempfile.NamedTemporaryFile(suffix=".onnx") as weights:
-            with mock.patch.object(
-                self.main, "default_model_path", return_value=Path(weights.name)
-            ):
-                gate = self.main.recording_voice_mask()
-        # Constructing the gate must not load the net: §2.2's laziness is
-        # what keeps a recording that never reaches a window free, and the
-        # file here is deliberately not a model.
-        self.assertIsInstance(gate, VoiceMask)
 
 
 class VoiceMaskEventTests(unittest.TestCase):
@@ -88,29 +42,10 @@ class VoiceMaskEventTests(unittest.TestCase):
     def test_the_shape_is_exactly_these_fields(self):
         # The renderer parses this message and nothing else; a field that
         # appears later without a reader is a contract nobody checked,
-        # and one that disappears breaks the pane silently. `score`, `openAt`
-        # and `closeAt` are read by the live meter, which draws the gate's own
-        # number between the gate's own lines.
+        # and one that disappears breaks the pane silently.
         self.assertEqual(
             set(self._event(state="idle", withheld_sec=0.0)),
-            {
-                "type",
-                "state",
-                "withheldSec",
-                "degraded",
-                "final",
-                "score",
-                # Per-track scores: the card lights the rows that matched
-                # the window just judged.
-                "tracks",
-                # Seconds of the take the gate has been handed: the claim
-                # button counts them out.
-                "heardSec",
-                # Solo could not identify this take: nothing was withheld.
-                "unverified",
-                "openAt",
-                "closeAt",
-            },
+            {"type", "state", "withheldSec", "degraded", "final", "heardSec"},
         )
 
     def test_the_final_report_says_the_recording_is_over(self):

@@ -1,99 +1,97 @@
-# Solo — the contract as it stands
+# Solo — the contract
 
-Solo keeps only the owner's voice and withholds the rest. This file is the
-contract the code is checked against; the design that came before it — three
-settings slots with a six-second press, a room-derived scale, hand-picked
-threshold pairs — is kept in `docs/archive/SOLO_FIRST_DESIGN.md` for the record
-and is **not** a description of what runs. Read it as history, never as spec.
+With a voice enabled, the provider gets the owner's voice extracted from the
+room, not a gated copy of the room. Section 5 says how far that holds.
 
 ## 1. What Solo promises
 
-1.1 **Only the owner's voice reaches the provider.** A window that is not his is
-zeroed in the forwarded copy; the take on disk keeps every byte, and the byte
-count stands.
-1.2 **The take is untouched.** Solo never edits, trims or re-encodes a
-recording. What it refused is still there, and History still has it.
-1.3 **A refusal is never silent.** The pane says what was withheld and how much.
-1.4 **Off is no object at all** — not a filter that copies. With Solo off the
-receive loop runs exactly the bytes it always ran.
-1.5 **No API call, no cost, no text.** The decision is a cosine between
-embeddings computed here.
-1.6 **Nothing is inferred about a person.** A track is created by an act of the
-owner's, and by nothing else.
-1.7 **The transcript is built from the forwarded copy.** 1.2 keeps the room in
-the take, so the take is never what a repair pass decodes: the finalize-time
-recovery reads the gate's own output, and a stop that never received an
-envelope delivers the gated live reading instead of re-transcribing the saved
-audio. Zeroing the wire and then restoring the room from disk is the same
-failure at one remove.
+1.1 **Extracted, not judged.** `backend/voice_extract.py` runs PS4 (a
+target-speaker network conditioned on the owner's embedding) on the live
+stream and keeps the part of it that is the owner. Near voices are removed;
+far-field voices and overlap are not reliably (5.4, 5.5).
+1.2 **Same bytes out as in.** The forwarded copy has the take's length and
+order, so `bytes_sent` and every provider offset stay on the take's timeline.
+1.3 **The take on disk is untouched.** Solo never edits a recording; History
+still has every word.
+1.4 **Fail closed.** A block whose voiced frames come out more than 10 dB
+below the input (`RESIDUE_DB`) is the room's residue and is zeroed; a gate that
+falls behind withholds what it cannot process (`MaskWorker.degraded`).
+1.5 **No owner yet means passthrough until "That is me".** With the models
+present every take gets an extractor; with no voice enabled it forwards the
+stream untouched, so the first press can make the first voice. The press
+switches it to extraction from that moment on.
+1.6 **No models is no object.** `recording_voice_mask()` is `None` and the
+receive loop runs the bytes it always ran; with a voice enabled that is a
+warning, the take is forwarded unmasked, nothing else breaks.
+1.7 **The transcript is built from the forwarded copy.** The finalize-time
+recovery reads the gate's own output (the solo spool), never the unfiltered
+take, or the room would come back.
+1.8 **One call site.** `_forward_pcm` -> `MaskWorker` -> `VoiceExtractor`,
+in both live transports.
+1.9 **Nothing leaves the machine.** No API call, no cost.
 
-## 2. How a track is made
+## 2. The voiceprint
 
-2.1 A track comes from **one take**: the owner presses *That is me* while
-recording, the press keeps the seconds the gate itself was handed, and a name is
-asked straight after. Measured 2026-12-03 on the labelled refs: the same voice
-through the take's channel agrees with itself at 0.58–0.65, and a track stored
-from a later session scored its own owner at only 0.20–0.22 while an unrelated
-voice sat at 0.12–0.16. A stored track is therefore a weak cross-session ruler,
-not an identity.
-2.2 **Two seconds is the floor** (`CLAIM_MIN_SECONDS`). The button counts them
-itself, from the moment the take starts, and says how many it has.
-2.3 **Settings records nothing.** Seven rows, one switch and one Remove each. An
-empty row says where a track comes from.
-2.4 **A full store refuses the save** (409) instead of overwriting a track.
-2.5 A track is stored with **the numbers its own take measured**: `self_floor`
-(how alike the voice's own windows are) and `level_db` (the level it spoke at).
-A track written without them cannot be switched on, so the press never writes
-zeros.
+2.1 Made by one act: the owner presses **That is me** during a take. The press
+takes the clearest 10 s of the last 30 (`claim_audio`), embeds them with the PS4
+encoder and hands the embedding to the running extractor, so it applies at once.
+Two seconds is the floor (`CLAIM_MIN_SECONDS`).
+2.2 Saving the claim (`/api/voice/claim/save`) writes the press's audio as
+`voice_profiles/slot{n}-{UTC}.wav` (16 kHz mono PCM16) and stores
+`{name, vector, capture}` with the PS4 embedding as `vector`, then enables the
+slot. A full store (7) refuses with 409.
+2.3 `voice_profiles.json` carries `"model": "ps4"`. A file without it (CAM++
+vectors from the old gate are also 192-d, in another space) reads as no
+profiles; the owner presses once more.
+2.4 Settings records nothing; it switches and removes.
 
-## 3. How the gate decides
+## 3. The model
 
-3.1 **The reference is the enrolled voice.** Every window is scored by its
-cosine to the track the owner saved, read as a z against the cohort of other
-voices: "closer to my recorded voice than the average stranger is". The track
-decides; the cohort only fixes the scale, so a microphone or a day cannot move
-the line. This is the gate the owner asked for: not who is talking in the room,
-but whether this is the voice he recorded.
-3.2 **A claim replaces the track** for the rest of the take, and the name step
-makes that voice the enabled track. The press keeps the clearest ten seconds of
-the **last thirty**, not the loudest ten seconds anywhere in the take: a press
-after speaking must not pull an earlier neighbour.
-3.3 **No shrug band.** `TRACK_OPEN_Z` and `TRACK_CLOSE_Z` are both 1.0: a window
-that is not clearly the track is not forwarded. Measured 2026-12-03 on the
-labelled refs: with a 0.5 close the other voice kept 73% of its audio through
-the 0.5?1.0 band; without the band, 17.7%.
-3.4 **Every window is judged.** The session level test is not a skip test: a
-voice across the room is exactly what it calls unvoiced. Skipping those hops
-forwarded 184 of 184 of the other speaker's hops while the scorer was refusing
-him at 0.2?0.3 (measured 2026-12-03).
-3.5 **A hop in a refused window is zeroed whether or not the level test calls it
-voiced.** Zeroing room tone costs nothing; forwarding a refused turn costs the
-feature.
-3.6 **Every learned track counts, but not its prototypes.** A window that
-matches any saved version is the owner's. The prototypes are not used as
-identity: a prototype from a take that held the room is a second way to say
-"the room is him" ? measured 2026-12-03, the other voice kept 73% with them
-against 17.7% without.
-3.7 **A track is a model of a voice, not of a room.** The enabled track was
-learned from a take that already held other voices: today's 269 s conversation
-scored z 1.29 against it (75% of windows at z ? 1), while the owner's own older
-recordings scored 0.10?0.30. It must be re-learned from a clean sample on the
-dictation microphone; with such a track the same conversation is refused.
+PS4 (Ning et al. 2026, Apache-2.0): BSRNN conditioned on an ECAPA embedding,
+two ONNX graphs in `models/` (gitignored): `tse_ps4_encoder.onnx`,
+`tse_ps4_separator.onnx`. Export from the checkpoint with the plugin venv:
 
-## 4. Measured, on this desk
+    python -I backend/tools/export_tse_onnx.py <checkpoint.pt> [--out models]
 
-4.1 Cross-session identity with a stored track is weak on every model shipped
-here: on the seven labelled refs the equal-error rate was 18?23% (CAM++ zh_en
-advanced, WeSpeaker CAM++/ResNet34, ERes2Net, TitaNet). The stored profile
-scored its own owner at 0.20?0.22 and an unrelated voice at 0.12?0.16. A hard
-per-window threshold cannot be made from that.
-4.2 With a **clean same-channel track**, the cohort z separates: the owner's
-windows sat at 0.66?2.45 and an unrelated voice at ?0.92 to 0.83.
-4.3 Same clean track, live gate on the labelled refs: the 269 s conversation
-kept 6.2% of its audio (was 98.6% with the room-trained track and the
-opening-voice rule), the owner's own take 100%, another owner take 91.9%, the
-other voice 17.7% (was 73%). The remaining leak is the opening two seconds and
-the one-second tail at every turn.
-4.4 These numbers move with the microphone and the room. They are the record of
-one desk on one day, not constants: measure again before trusting them
-elsewhere.
+STFT, iSTFT and log-mel run in numpy; the runtime needs only onnxruntime.
+`voice_extract.models_present()` is the one test of whether Solo can run.
+
+## 4. Latency
+
+The separator is bidirectional, so each 2 s block is cut from a run over 1 s of
+history, the block and 0.5 s of lookahead (`BLOCK_MS`, `LEFT_MS`, `RIGHT_MS`),
+three blocks at a time (`WORKERS`). Block plus lookahead, 2.5 s, is the delay
+at steady state when the CPU keeps up; see 5.3 for when it does not.
+
+## 5. Measured
+
+Owner's labelled refs on this desk (`owner*`, `leo*`, 16 kHz), streaming path,
+ONNX, enrolment from 10 s of a room take as the press would take it.
+
+5.1 **Parity.** `TargetSpeakerModel` end to end vs PS4's own `inference.py`
+model: 2.3e-6 (output peak 0.77). ONNX vs torch: encoder 4.6e-6, separator 4.4e-5 (spectrum scale
+10); numpy log-mel vs torch 3.8e-4; istft(stft(x)) 6e-8.
+5.2 **Energy kept on voiced frames / share zeroed, at `RESIDUE_DB` -10:**
+owner +0.3 dB / 38% (the zeroed share is his pauses); owner in the room
++0.7 dB / 38%; Leo at the mic -21.4 dB / 98%; Leo in the room -3.1, -12.0,
+-19.0 dB / 52%, 94%, 91% on the three room refs. Whisper-small words, in -> out:
+owner 16 -> 12, owner in the room 44 -> 29, Leo 17 -> 2, Leo in the room
+49 -> 24, 19 -> 1, 33 -> 2.
+5.3 **Speed: not real time on this CPU under load.** The separator costs about
+0.8 s per second of audio it runs over (onnxruntime, 4 threads, i7-13650HX);
+with context every block pays 1.75x. Measured real-time factor 1.4 (1 worker,
+~40% background load) to 1.6 (3 workers, ~80% load); no unloaded figure was
+obtained. A stream that falls behind degrades and withholds (1.4).
+5.4 **Overlap.** Owner and Leo in the room summed: SI-SDR of the owner went
++0.1 -> -2.5 dB at equal level, -5.8 -> 0.0 dB with Leo 6 dB louder. Separation of
+two speakers talking at once is not achieved.
+5.5 **Known failure: Leo in the room.** The model scores far-field Leo as the
+owner on about half of one ref; no threshold removes him without cutting the
+owner. Enrolment from a different microphone condition (clean mic vs room) cut
+the owner in the room to a -15 dB median: enrol from the live stream.
+
+## 6. Superseded
+
+The cosine gate (CAM++ score per 2 s window, cohort z, threshold tuner) leaked
+the room and cut the owner (18-23% equal error across sessions on this desk)
+and was removed; its history is in git.

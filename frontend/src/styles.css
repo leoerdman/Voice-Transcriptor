@@ -4418,76 +4418,10 @@ canvas {
   line-height: 1.5;
 }
 
-/* The tuner: a take drawn as bars, the thresholds as lines over them. Only
-   tokens the theme declares: a fallback literal here is a second palette. */
-.voice-tune { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line); }
-.voice-tune-head { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; }
-.voice-tune-select { flex: 1; min-width: 0; }
-.voice-tune-strip { position: relative; display: flex; align-items: flex-end; gap: 2px; height: 120px; padding: 4px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface-1); overflow-x: auto; overflow-y: hidden; }
-.voice-tune-bar { flex: 0 0 6px; width: 6px; border-radius: 1px 1px 0 0; background: var(--state-success-dot); }
-.voice-tune-bar.is-cut { background: var(--danger-dot); }
-.voice-tune-bar.is-between { background: var(--state-warning-dot); }
-.voice-tune-bar.is-far { background: var(--text-3); opacity: 0.45; }
-.voice-tune-line { position: absolute; left: 4px; right: 4px; height: 0; border-top: 2px dashed var(--text-1); pointer-events: none; z-index: 2; }
-.voice-tune-line.is-open { border-top-color: var(--state-success-dot); }
-.voice-tune-line.is-close { border-top-color: var(--danger-dot); }
-.voice-tune-sliders { display: flex; gap: 16px; margin-top: 10px; }
-.voice-tune-slider { display: flex; align-items: center; gap: 8px; flex: 1; }
-.voice-tune-slider input[type="range"] { flex: 1; }
-.voice-tune-value { min-width: 4ch; font-variant-numeric: tabular-nums; }
-.voice-tune-actions { display: flex; gap: 8px; margin-top: 8px; }
-.voice-slot-tune { flex-shrink: 0; }
-
-/* The live meter: what the microphone hears (bars) and what Solo decided
-   (needle between two lines). Only tokens the theme declares. */
+/* The live meter: what the microphone hears. Only tokens the theme declares. */
 .live-meter { margin: 6px 0 8px; display: grid; gap: 6px; }
 .live-meter-spectrum { display: flex; align-items: flex-end; gap: 1px; height: 64px; padding: 2px 4px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface-1); overflow: hidden; }
 .live-meter-bar { flex: 1 1 0; min-width: 1px; height: 1%; border-radius: 1px 1px 0 0; background: var(--text-3); opacity: 0.75; transition: height 60ms linear; }
 .live-meter-spectrum.is-quiet .live-meter-bar { opacity: 0.22; }
-.live-meter-judge { display: grid; gap: 4px; }
-.live-meter-track { position: relative; height: 10px; border-radius: var(--radius-xs); background: var(--surface-2); }
-.live-meter-line { position: absolute; top: -2px; bottom: -2px; width: 1px; }
-.live-meter-line.is-open { background: var(--state-success-dot); }
-.live-meter-line.is-close { background: var(--danger-dot); }
-.live-meter-needle { position: absolute; top: -4px; bottom: -4px; width: 3px; margin-left: -1px; border-radius: 2px; background: var(--text-1); transition: left 120ms linear; }
-.live-meter-track.is-owner .live-meter-needle { background: var(--state-success-dot); }
-.live-meter-track.is-stranger .live-meter-needle { background: var(--danger-dot); }
-.live-meter-track.is-between .live-meter-needle { background: var(--state-warning-dot); }
-.live-meter-caption { font-size: 12px; color: var(--text-2); }
-
-.voice-tune-level { display: flex; gap: 8px; align-items: center; margin: 8px 0; font-size: 13px; color: var(--text-2); }
-.voice-tune-hint { font-size: 13px; color: var(--text-2); }
-
 .voice-slot.is-catching { border-color: var(--state-success-dot); }
 
-/* Which learned versions say the same thing twice. */
-.voice-overlap { display: grid; gap: 4px; margin-top: 6px; }
-.voice-overlap-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 13px; color: var(--text-muted); }
-.voice-overlap-row.is-redundant { color: inherit; }
-
-/* The track matching the window just judged, lit for as long as it keeps
-   matching. A version that never lights is a version doing nothing.
-   It has to be unmistakable at a glance: the kept row already carries a green
-   edge, so a brighter edge alone read as "the colour does not change" (the
-   report that produced this rule). A filled row and a word do not. */
-.voice-slot.is-firing {
-  background: rgba(98, 199, 123, 0.18);
-  box-shadow:
-    0 0 0 2px var(--state-success-dot) inset,
-    0 0 16px rgba(98, 199, 123, 0.28);
-  transition: background 120ms linear, box-shadow 120ms linear;
-}
-
-.voice-slot.is-firing .voice-slot-name {
-  color: #e4f7ea;
-}
-
-.voice-slot.is-firing .voice-slot-meta {
-  color: var(--state-success-dot);
-}
-
-.voice-slot.is-firing .voice-slot-meta::after {
-  content: " · catching";
-  color: var(--state-success-dot);
-  letter-spacing: 0.04em;
-}

@@ -33,13 +33,6 @@ export interface VoiceProfileSlot {
   createdAt: string;
   /** The name the user gave this voice; empty when the store has none. */
   name: string;
-  /**
-   * The pair this voice is judged by, as the store reports it: the diarizer's
-   * own scale when nobody tuned it. The tuner opens its sliders here, so a
-   * first look shows the numbers the gate is really using.
-   */
-  openAt: number;
-  closeAt: number;
 }
 
 export interface VoiceProfilesStatus {
@@ -112,16 +105,7 @@ function normalizeSlot(raw: unknown, slot: number): VoiceProfileSlot | null {
   // The store stamps every write. An object without a stamp is not a
   // profile, and a switch over no profile is a lie.
   if (!createdAt) return null;
-  const record = raw as Record<string, unknown>;
-  const openAt = Number(record.open_at);
-  const closeAt = Number(record.close_at);
-  return {
-    slot,
-    createdAt,
-    name,
-    openAt: Number.isFinite(openAt) && openAt > 0 ? openAt : 0.5,
-    closeAt: Number.isFinite(closeAt) && closeAt > 0 ? closeAt : 0.42,
-  };
+  return { slot, createdAt, name };
 }
 
 /** The payload as this section may trust it. */
@@ -246,11 +230,6 @@ export function voiceMaskView(
     // learned.
     visible: false,
     invite: true,
-    // The old sentence said the press would use "your latest recording",
-    // which is exactly what it did — and what made the card impossible to
-    // understand: it asked for nothing and took somebody's last meeting.
-    summary:
-      "Off. Nothing learned yet — press a switch and the microphone records " +
-      "your voice for six seconds.",
+    summary: "Off. Nothing learned yet — press “That is me” while recording.",
   };
 }

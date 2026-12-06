@@ -402,24 +402,11 @@
             <div class="pane-note" id="voiceMaskNote" hidden></div>
             
             <!--
-              What the microphone hears, and what Solo did about it — two
-              different questions, drawn as two different rows. The spectrum
-              moves for anybody in the room; the needle is the cosine Solo
-              actually computed, between the two lines it is judged by. Shown
-              only while a recording runs, so the pane carries no meter it is
-              not using.
+              What the microphone hears: the spectrum moves for anybody in the
+              room. Shown only while a recording runs.
             -->
             <div class="live-meter" id="liveMeter" hidden>
               <div class="live-meter-spectrum" id="liveMeterSpectrum" aria-hidden="true"></div>
-              <div class="live-meter-judge">
-                <div class="live-meter-track" id="liveMeterTrack">
-                  <span class="live-meter-line is-close" id="liveMeterCloseLine"></span>
-                  <span class="live-meter-line is-open" id="liveMeterOpenLine"></span>
-                  <span class="live-meter-needle" id="liveMeterNeedle"></span>
-                </div>
-                <span class="live-meter-caption" id="liveMeterCaption" role="status"
-                  aria-live="polite"></span>
-              </div>
             </div>
             <pre class="out" id="liveOutput" data-placeholder="Waiting for audio..."></pre>
           </div>
@@ -903,50 +890,6 @@
                 through the same microphone and the same processing.
               -->
               <div class="voice-slots" id="voiceProfileSlots" role="list"></div>
-              <!--
-                The tuner: one take scored window by window, the two thresholds
-                drawn over it as lines, and the share numbers under it. This is
-                the answer to "which of these parameters work" — the owner sees
-                it instead of asking for one more guess.
-              -->
-              <div class="voice-tune" id="voiceTune" hidden>
-                <div class="voice-tune-head">
-                  <button type="button" id="voiceTuneStart" class="btn btn-primary">Start listening</button>
-                  <button type="button" id="voiceTuneStop" class="btn" hidden>Stop</button>
-                  <span class="voice-tune-hint" id="voiceTuneHint">Move the lines while you speak.</span>
-
-                </div>
-                <div class="voice-tune-strip" id="voiceTuneStrip" role="img"
-                  aria-label="Every two-second window the microphone heard, scored against this voice"></div>
-                <div class="voice-tune-sliders">
-                  <label class="voice-tune-slider">
-                    <span>Open at</span>
-                    <input type="range" id="voiceTuneOpen" min="0.02" max="0.98" step="0.005" />
-                    <span class="voice-tune-value" id="voiceTuneOpenVal"></span>
-                  </label>
-                  <label class="voice-tune-slider">
-                    <span>Close at</span>
-                    <input type="range" id="voiceTuneClose" min="0.01" max="0.98" step="0.005" />
-                    <span class="voice-tune-value" id="voiceTuneCloseVal"></span>
-                  </label>
-                </div>
-                <p class="settings-note" id="voiceTuneLegend">
-                  Bars are 1-second windows of your microphone, scored against this voice:
-                  <b>green</b> = let through, <b>red</b> = withheld, <b>amber</b> = between the
-                  two lines, <b>grey</b> = withheld by loudness alone. The lines are similarity
-                  to your voice (0 = a stranger, 1 = you) — not volume.
-                </p>
-                <label class="voice-tune-level">
-                  <input type="checkbox" id="voiceTuneLevelRule" checked />
-                  <span id="voiceTuneLevelText">Withhold anything far quieter than the voice was learned at</span>
-                </label>
-                <p class="settings-note" id="voiceTuneNow"></p>
-                <p class="settings-note" id="voiceTuneSummary"></p>
-                <div class="voice-tune-actions">
-                  <button type="button" id="voiceTuneSave" class="btn btn-primary">Save for this voice</button>
-                  <button type="button" id="voiceTuneReset" class="btn">Back to measured</button>
-                </div>
-              </div>
               <!--
                 The recording indication, while an enrolment is really
                 recording: the window's own dot (`.record-toggle-dot`, red and

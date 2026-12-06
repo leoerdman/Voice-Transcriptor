@@ -168,11 +168,7 @@ describe("voiceMaskView", () => {
     expect(view.visible).toBe(false);
     expect(view.invite).toBe(true);
     expect(view.summary).toContain("Nothing learned yet");
-    // What the press does, said where the press is: the microphone records.
-    // "latest recording" was the old behaviour and the whole reason the card
-    // read as "something is already there".
-    expect(view.summary).toContain("microphone records");
-    expect(view.summary).toContain("six seconds");
+    expect(view.summary).toContain("That is me");
     expect(view.summary).not.toContain("latest recording");
   });
 

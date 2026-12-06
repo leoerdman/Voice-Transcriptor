@@ -2,56 +2,10 @@ import { describe, expect, it } from "vitest";
 
 import {
   SPECTRUM_BARS,
-  meterCaption,
   meterIsQuiet,
-  meterZone,
-  scorePosition,
   spectrumBars,
   spectrumEdges,
-  type MeterState,
 } from "../src/live-meter";
-
-const state = (over: Partial<MeterState> = {}): MeterState => ({
-  score: 0.7,
-  openAt: 0.648,
-  closeAt: 0.551,
-  state: "open",
-  withheldSec: 0,
-  ...over,
-});
-
-describe("the needle", () => {
-  it("clamps a score to the bar it is drawn on", () => {
-    expect(scorePosition(0.7)).toBe(0.7);
-    expect(scorePosition(-0.2)).toBe(0);
-    expect(scorePosition(1.4)).toBe(1);
-    expect(scorePosition(null)).toBe(0);
-  });
-
-  it("names the comparison the gate made", () => {
-    expect(meterZone(state({ score: 0.7 }))).toBe("owner");
-    expect(meterZone(state({ score: 0.6 }))).toBe("between");
-    expect(meterZone(state({ score: 0.3 }))).toBe("stranger");
-    expect(meterZone(state({ score: null }))).toBe("nothing");
-  });
-
-  it("reads the boundaries the gate reads", () => {
-    // open is inclusive, close is not - the same rule as windowZone.
-    expect(meterZone(state({ score: 0.648 }))).toBe("owner");
-    expect(meterZone(state({ score: 0.5509 }))).toBe("stranger");
-  });
-
-  it("says whose voice it is, not which state the gate is in", () => {
-    expect(meterCaption(state({ score: 0.7 }))).toContain("your voice");
-    expect(meterCaption(state({ score: 0.3 }))).toContain("not your voice");
-    expect(meterCaption(state({ score: 0.6 }))).toContain("between the lines");
-    expect(meterCaption(state({ score: null }))).toContain("Nothing judged");
-  });
-
-  it("prints the number the decision was made on", () => {
-    expect(meterCaption(state({ score: 0.7123 }))).toContain("0.71");
-  });
-});
 
 describe("the spectrum", () => {
   it("spreads its bars logarithmically, not linearly", () => {
