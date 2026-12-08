@@ -11,22 +11,22 @@ const assert = require("node:assert/strict");
 const { applyShortcutUpdate, normalizeShortcutSet } = require("./shortcut-runtime");
 const { topLevelFunctionSource, mainSource } = require("./main-source");
 
-const BOUND = { record: "Alt+Left", paste: "Alt+Shift+V", screen: "Alt+Right", screenShot: "Alt+Down" };
+const BOUND = { record: "Alt+Left", paste: "Alt+Shift+V", screen: "Alt+Right", screenShot: "Alt+Down", feedback: "Alt+Up" };
 
 test("an update replaces every slot it carries, and an empty optional slot unbinds it", () => {
-  const r = applyShortcutUpdate(BOUND, { record: "F8", paste: "F7", screen: "", screenShot: "" });
-  assert.deepEqual(r, { ok: true, shortcuts: { record: "F8", paste: "F7", screen: "", screenShot: "" } });
+  const r = applyShortcutUpdate(BOUND, { record: "F8", paste: "F7", screen: "", screenShot: "", feedback: "" });
+  assert.deepEqual(r, { ok: true, shortcuts: { record: "F8", paste: "F7", screen: "", screenShot: "", feedback: "" } });
 });
 
 test("a slot the update does not carry keeps its current value", () => {
   const r = applyShortcutUpdate(BOUND, { record: "F8", paste: "F7" });
-  assert.deepEqual(r.shortcuts, { record: "F8", paste: "F7", screen: "Alt+Right", screenShot: "Alt+Down" });
+  assert.deepEqual(r.shortcuts, { record: "F8", paste: "F7", screen: "Alt+Right", screenShot: "Alt+Down", feedback: "Alt+Up" });
 });
 
 test("record and paste are required", () => {
   assert.deepEqual(applyShortcutUpdate(BOUND, { record: "", paste: "F7" }), { ok: false, reason: "missing record" });
   assert.deepEqual(applyShortcutUpdate(BOUND, { record: "F8" }), { ok: false, reason: "missing paste" });
-  assert.deepEqual(normalizeShortcutSet(null), { record: "", paste: "", screen: "", screenShot: "" });
+  assert.deepEqual(normalizeShortcutSet(null), { record: "", paste: "", screen: "", screenShot: "", feedback: "" });
 });
 
 // The handlers live inside app.whenReady, so they are read as text.

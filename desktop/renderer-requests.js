@@ -34,7 +34,7 @@ const RENDERER_REQUEST_CHANNELS = Object.freeze({
 });
 
 const SHORTCUT_ACTIONS = Object.freeze(["capture-start", "capture-cancel", "update"]);
-const SHORTCUT_SLOT_FIELDS = Object.freeze(["record", "paste", "screen", "screenShot"]);
+const SHORTCUT_SLOT_FIELDS = Object.freeze(["record", "paste", "screen", "screenShot", "feedback"]);
 /** Longest accelerator string main will look at (a real one is ~20 chars). */
 const ACCELERATOR_MAX_CHARS = 96;
 
@@ -43,7 +43,7 @@ const ACCELERATOR_MAX_CHARS = 96;
  * must refuse. Every slot is a trimmed, bounded string; nothing else in
  * the payload rides along.
  *
- * @returns {{ message: {action: string, record: string, paste: string, screen: string, screenShot: string} } | { error: string }}
+ * @returns {{ message: {action: string, record: string, paste: string, screen: string, screenShot: string, feedback: string} } | { error: string }}
  */
 function parseShortcutMessage(payload) {
   const p = payload && typeof payload === "object" ? payload : null;

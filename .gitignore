@@ -121,7 +121,6 @@ release-*/
 
 # Native helpers compiled by desktop/scripts/build-native.sh
 desktop/native/build/
-# Solo weights: the two PS4 ONNX files beside the app, exported with
-# backend/tools/export_tse_onnx.py — never a `git add -A` away from a blob.
-# backend/voice_extract.py::model_dir() reads exactly this directory.
+# Model weights beside the app (the old Solo PS4 exports): never a `git add -A`
+# away from a blob. Solo's current weights live in the data dir instead.
 /models/

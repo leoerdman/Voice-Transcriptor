@@ -165,6 +165,7 @@ const { recordingKey, createBoundedKeySet } = require("./renderer-epoch");
 // The runtime accelerator set and how a Settings update changes it
 // (S-11, DM-23).
 const { normalizeShortcutSet, applyShortcutUpdate, screenShotSlotStatus } = require("./shortcut-runtime");
+const { readSelectedText, postSelection, feedbackStatusText } = require("./selection-feedback");
 const {
   RENDERER_REQUEST_CHANNELS,
   parseShortcutMessage,
@@ -303,6 +304,8 @@ function shortcutDefaultsForPlatform(platform = process.platform) {
     // the two slots stay empty (nothing is registered).
     screen: String(defaults.screen || "").trim(),
     screenShot: String(defaults.screenShot || "").trim(),
+    // Solo's "this is mine": the selected words are the owner's voice.
+    feedback: String(defaults.feedback || "").trim(),
   };
 }
 
@@ -6970,6 +6973,61 @@ async function pasteLatestTranscriptFromShortcut() {
   }
 }
 
+let feedbackShortcutInFlight = false;
+
+/**
+ * Solo's "this is mine" hotkey (docs/SOLO.md section 7): the words selected
+ * in the front app are the owner's. The selection is copied and read back
+ * (./selection-feedback), the user's clipboard is put back as after a paste,
+ * and the backend finds the recording the words came from and queues it.
+ */
+async function markSelectionAsMine() {
+  if (feedbackShortcutInFlight) return;
+  feedbackShortcutInFlight = true;
+  const lease = clipboardLeases.acquire();
+  let status = "No Selection";
+  let kind = RECORDING_STATUS_KIND.WARN;
+  try {
+    // The capsule first, as the paste-last hotkey does with "Pasting":
+    // the press is acknowledged before any of the work runs.
+    await publishRecordingStatus("Marking");
+    // The press fires while its own chord is held; a copy keystroke sent
+    // now would carry those modifiers (see awaitModifierRelease).
+    await awaitModifierRelease({
+      trigger: "hotkey",
+      accelerator: lastShortcutStatus?.feedback?.active || lastShortcutStatus?.feedback?.desired || "",
+    });
+    const selection = await readSelectedText({ platform: process.platform, clipboard, runCommand, sleep });
+    safeExecSync("feedback:clipboardRestore", () => restoreClipboard(lease.snapshot));
+    if (!selection.ok) {
+      appendMainLog(`[this-is-mine] copy failed: ${compactLogText(selection.reason)}`);
+      if (needsMacPastePermissionPrompt(selection.reason)) scheduleMacPastePermissionsPrompt(selection.reason);
+    } else if (selection.text.trim()) {
+      const answer = await postSelection({
+        http,
+        baseUrl: BASE_URL,
+        token: BACKEND_API_TOKEN,
+        selection: selection.text,
+      });
+      status = feedbackStatusText(answer);
+      kind = answer.queued ? RECORDING_STATUS_KIND.OK : RECORDING_STATUS_KIND.WARN;
+      appendMainLog(`[this-is-mine] queued=${answer.queued ? 1 : 0} words=${Number(answer.words) || 0} len=${selection.text.length}`);
+    }
+  } catch (e) {
+    status = "Not Saved";
+    appendMainLog(`[this-is-mine] failed: ${compactLogText(e?.message || e)}`);
+  } finally {
+    lease.settle();
+  }
+  try {
+    await setRecordingStatus(status, kind);
+    await sleep(RECORDING_STATUS_TERMINAL_DWELL_MS);
+    resetRecordingStatusState();
+  } finally {
+    feedbackShortcutInFlight = false;
+  }
+}
+
 function escapeHtml(text) {
   return String(text || "")
     .replace(/&/g, "&amp;")
@@ -9964,6 +10022,7 @@ app.whenReady().then(async () => {
           paste: migrated.paste,
           screen: String(ui.shortcut_screen || defaults.screen).trim() || defaults.screen,
           screenShot: migrated.screenShot || defaults.screenShot,
+          feedback: String(ui.shortcut_feedback || defaults.feedback).trim() || defaults.feedback,
         };
       }
     } catch (e) {
@@ -10079,8 +10138,20 @@ app.whenReady().then(async () => {
         },
       });
     }
+    if (shortcuts.feedback) {
+      bindings.push({
+        action: "feedback",
+        accelerator: shortcuts.feedback,
+        handler: () => {
+          markSelectionAsMine().catch((e) => {
+            appendMainLog(`[shortcut] this-is-mine failed: ${e?.message || e}`);
+            resetRecordingStatusState();
+          });
+        },
+      });
+    }
     const routes = hotkeyRouter.apply(bindings);
-    const SLOT_NAMES = { record: "recording", paste: "paste-last", screen: "screen-mode" };
+    const SLOT_NAMES = { record: "recording", paste: "paste-last", screen: "screen-mode", feedback: "this-is-mine" };
     for (const [action, route] of Object.entries(routes)) {
       // WARN: a failed registration is silent otherwise — the app
       // looks like it started fine and the hotkey simply never fires.
@@ -10141,6 +10212,7 @@ app.whenReady().then(async () => {
       record: routes.record,
       paste: routes.paste,
       screen: screenRoute,
+      feedback: routes.feedback || { desired: shortcuts.feedback || "", active: "", error: "" },
       // Bound only during a screen take; outside one, ``error`` is what
       // a registration probe answered, so a key another app owns is
       // reported before the take where it would be dead (DM-24, S-09).
@@ -10167,6 +10239,7 @@ app.whenReady().then(async () => {
       `[shortcuts] registered: record=${bound(routes.record)} ` +
       `paste=${bound(routes.paste)} ` +
       `screen=${routes.screen ? bound(routes.screen) : (screenSupported ? "FAILED" : "unsupported")} ` +
+      `feedback=${routes.feedback ? bound(routes.feedback) : "-"} ` +
       `screenShot=${desiredScreenShotHotkey || "-"}`,
     );
   }
@@ -10201,7 +10274,8 @@ app.whenReady().then(async () => {
       clearShortcutCaptureFailsafe();
       appendMainLog(
         `[shortcuts] bridge live reload: record=${activeShortcuts.record} paste=${activeShortcuts.paste} ` +
-        `screen=${activeShortcuts.screen || "-"} screenShot=${activeShortcuts.screenShot || "-"}`,
+        `screen=${activeShortcuts.screen || "-"} screenShot=${activeShortcuts.screenShot || "-"} ` +
+        `feedback=${activeShortcuts.feedback || "-"}`,
       );
       registerGlobalShortcuts();
     }

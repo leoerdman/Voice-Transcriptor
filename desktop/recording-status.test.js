@@ -103,6 +103,7 @@ test("every status the main process produces gets the state it means", () => {
     ["Transcribing", K.TRANSCRIBING],
     ["Upscaling", K.UPSCALING],
     ["Pasting", K.TRANSCRIBING],                 // was: transcribing mode, neutral tone
+    ["Marking", K.TRANSCRIBING],                 // the "this is mine" press at work
     ["Pasted", K.OK],
     ["Paste Sent", K.OK],
     ["Sent", K.OK],

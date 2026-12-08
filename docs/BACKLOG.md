@@ -11,9 +11,9 @@ when it is picked up, and then it is planned like any other change.
 - **State.** Not planned. Nothing of it exists: the live socket takes one
   client (`backend/main.py`, `/ws/transcribe`), there is no join, invite, room
   or participant route anywhere, and `docs/SOLO.md` decides which voices are
-  *let through* — never who may connect.
+  *kept in a transcript* — never who may connect.
 - **Would touch.** The recording FSM (`desktop/recording-status.js`), the live
-  socket contract, and Solo's single call site.
+  socket contract, and Solo's end-of-take attribution.
 
 ## Recording pause
 
@@ -25,3 +25,18 @@ when it is picked up, and then it is planned like any other change.
 - **Would touch.** The FSM, the final envelope
   (`contracts/live-final-envelope.json`), and the renderer's one recording
   state line.
+
+## Solo: extract the owner from overlapped speech
+
+- **The want.** Words said while another voice talks over the owner survive
+  Solo's attribution more often. Measured with real large-v3 on the eval set:
+  with the other voice 7 dB below the owner, ASR on the mixture keeps 93.7% of
+  the owner's overlapped words and span attribution keeps 91.0%; with the other
+  voice as loud as the owner or louder (0 / +6 dB) only 50.6% are kept.
+  Word-level re-attribution was worse and is rejected.
+- **State.** Not planned. Overlap is now detected and dropped
+  (`docs/SOLO.md` 2.5), the owner's overlapped words with it. PS4
+  target-speaker extraction on those regions, re-transcribed, would raise the
+  hard case to about 65% and win them back.
+- **Would touch.** `backend/voice_attribution.py` and `_apply_solo_attribution`
+  in `backend/main.py`.

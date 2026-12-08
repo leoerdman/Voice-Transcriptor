@@ -18,8 +18,7 @@ Voice Transcriptor/
 ├── .python-version                # Python version the shipped runtime is built with (SSOT)
 ├── contracts/                     # cross-domain wire fixtures: live-final-envelope.json, live-defaults.json, screen-session.json (fail the build on drift)
 ├── .env.example                   # user-facing environment-variable SSOT
-├── docs/                          # PRODUCT.md, VISION.md, ROADMAP.md, OPTIMIZATION.md, TASKS_2026-11-23.md (open-task registry), install guides, research/; archive/ holds past session handoffs and audit ledgers
-├── docs/                          # VERIFIED_AUDIT.md, AUDIT_2026-08.md, PRODUCT.md, VISION.md, SOLO.md (skeleton), BACKLOG.md, install guides
+├── docs/                          # PRODUCT.md, VISION.md, ROADMAP.md, OPTIMIZATION.md, TASKS_2026-11-23.md (open-task registry), install guides, SOLO.md (the Solo contract), BACKLOG.md, research/; archive/ holds past session handoffs and audit ledgers
 ├── backend/                       # FastAPI backend and transcription pipeline
 ├── frontend/                      # Vite/TypeScript renderer
 └── desktop/                       # Electron shell and package config
@@ -66,14 +65,14 @@ backend/
 ├── recording_names.py         # recording file-name SSOT: `YYYYMMDD-HHMMSS[-xxxx]` from the recording's local time; recognises legacy `<timestamp>__<title>` stems
 ├── screen_sessions.py         # screen-mode screenshots SSOT: staging → `<stem>.screens` beside the recording, serving, orphan sweep (retention shares the audio rule)
 ├── live_envelope.py           # the `final` WebSocket envelope: one shape, one constructor
-├── voice_extract.py           # Solo: PS4 target-speaker extraction in blocks; the owner's voice comes out, the byte count never moves
-├── voice_mask_worker.py       # that gate on one thread: submit never waits, close flushes, order and byte count kept
-├── voice_profiles.py          # seven slots of {name, PS4 embedding, capture WAV} on disk, one of them switched on
+├── voice_attribution.py       # Solo: CAM++ embeddings of word spans, clustered with the owner's anchors, plus the pyannote overlap detector; says which words of a finished take are the owner's (docs/SOLO.md)
+├── voice_profiles.py          # the Solo flag on disk (the voice itself is the training set in voice_feedback.py)
+├── voice_feedback.py          # Solo's feedback: the words sidecar of every live take, the "this is mine" matcher, and the training set (the takes the owner marked, their cached embeddings, the newest-10 / 600 MB cycle) the anchors are derived from
 ├── async_tasks.py             # ending started asyncio tasks without ending the awaiting coroutine (one owner of the pattern)
 ├── http_retry.py              # remote request retry handling
 ├── jobs.py                    # in-memory job store and cancellation
 ├── storage.py                 # atomic write helpers
-├── tools/                     # operator scripts (not imported by the app), e.g. deepgram_live_ab.py A/B tool, export_tse_onnx.py (PS4 -> models/*.onnx)
+├── tools/                     # operator scripts (not imported by the app), e.g. deepgram_live_ab.py A/B tool
 └── tests/                     # backend unit/regression tests
 ```
 
@@ -131,10 +130,9 @@ frontend/
     ├── gated-poll.ts                 # conditional-polling scheduler SSOT (pure, timer-injected)
     ├── error-text.ts                 # readable text for thrown values SSOT (pure)
     ├── list-window.ts                # history-list windowing policy SSOT (pure)
-    ├── voice-mask-note.ts            # the one line that says a refusal is happening: reported seconds, never a lost-take claim (pure)
-    ├── voice-profiles-section.ts     # Settings → Solo: three slots, one switch each, and what the line under the heading says (pure)
-    ├── voice-enrol-prompt.ts         # what a press costs: the six seconds, the line to read out loud, the countdown while it records (pure)
-    ├── enrol-audio.ts                # capture arithmetic: 16 kHz averaging decimation, PCM16LE, seconds held (pure)
+    ├── solo-note.ts                  # what Solo did to the take just stopped: words of other voices removed, or that it could not tell (pure)
+    ├── recording-original.ts         # History's Original view: every word of a take, dropped ones dimmed, marked ones lit, Reset marks visibility (pure)
+    ├── voice-profiles-section.ts     # Settings → Solo: the switch, what was learned, and what the lines under the heading say (pure)
     └── update-check.ts               # GitHub release detection (Level 1), version compare (pure)
 ```
 
@@ -202,6 +200,7 @@ desktop/
 ├── own-process.js                  # the one "is this our own app" rule, from the app's name, for the activation and paste-target checks (pure, node --test)
 ├── renderer-epoch.js               # which renderer a recording id belongs to, so a reloaded renderer's ids are never confused (pure, node --test)
 ├── shortcut-runtime.js             # the accelerators bound right now and how a Settings update changes them (pure, node --test)
+├── selection-feedback.js           # Solo's "this is mine" press: copy the front app's selection, read it back, ask the backend (pure, node --test)
 ├── capsule-geometry.js             # the recording capsule's window size and placement (pure, node --test)
 ├── capsule-wave-scroll.js          # the capsule waveform's motion: a bar's place is a function of time alone (pure, injected into the page, node --test)
 ├── capsule-power.js                # the capsule window's idle cost (throttling on while hidden) and its press-to-visible metric line

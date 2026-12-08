@@ -38,7 +38,6 @@ from fastapi import (
     File,
     Form,
     HTTPException,
-    Query,
     Request,
     UploadFile,
     WebSocket,
@@ -82,14 +81,8 @@ from backend.model_catalog import (
 )
 from backend.audio_mime import AUDIO_EXT_TO_MIME, audio_content_type
 from backend.media_tokens import MediaTokens
-from backend import voice_extract
-from backend.voice_mask_worker import MaskState, MaskWorker
-from backend.voice_profiles import (
-    NAME_MAX_CHARS,
-    SLOTS,
-    ProfileError,
-    VoiceProfileStore,
-)
+from backend import voice_attribution, voice_feedback
+from backend.voice_profiles import VoiceProfileStore
 from backend.audio import (
     AudioError,
     compact_audio_chunks_for_remote,
@@ -178,6 +171,7 @@ from backend.remote_deepgram_live import (
     DeepgramLiveConfig,
     DeepgramLiveError,
     DeepgramLiveSession,
+    join_segment_texts,
     live_config,
     resolve_live_language,
 )
@@ -522,6 +516,8 @@ async def _app_lifespan(_app: "FastAPI") -> AsyncIterator[None]:
     warm_boot = asyncio.get_running_loop().create_task(
         _prewarm_deepgram_at_boot(), name="deepgram-warm-boot"
     )
+    # Feedback queued before the last exit is learned from now (docs/SOLO.md 7).
+    _kick_voice_feedback_drain()
     # A synchronous step on the loop delays every live frame and request
     # at once; this is what makes such a stall visible (backend.loop_stall).
     stall_watch = asyncio.get_running_loop().create_task(
@@ -1333,7 +1329,7 @@ def _delete_live_recovery(session_id: str) -> bool:
     # with the spool still present and the entry still offered, which is
     # the honest outcome; removing the spool first would end with a
     # discarded recording that still has a sidecar and looks discarded.
-    for suffix in (".json", ".pcm16", LIVE_SOLO_SPOOL_SUFFIX):
+    for suffix in (".json", ".pcm16"):
         for path in LIVE_RECOVERY_DIR.glob(f"{stem_glob}{suffix}"):
             path.unlink(missing_ok=True)
             removed = True
@@ -4947,14 +4943,6 @@ async def ws_transcribe(websocket: WebSocket):
         - ``{"type": "final", "text": str, "segments": [...],
              "durationSec": float}`` — the canonical transcript at end
           of session.
-        - ``{"type": "voice-mask", "state": str, "withheldSec": float,
-             "degraded": bool, "final": bool}`` — (only while a voice
-          profile is enabled) how much audio the target-speaker gate
-          zeroed before it reached the provider, sent on every change of
-          state and once more at stop (``final: true``). Drawn as a line
-          beside the pane, never merged into the transcript: a refused
-          voice is silence in the copy the provider reads, and silence
-          that nobody explains reads as lost speech (§5.3, §5.4).
         - ``{"type": "error", "error": str}`` — unrecoverable failure.
     """
     # Kick the recovery cleanup off the event loop — the websocket
@@ -5365,7 +5353,6 @@ def _finalize_live_recovery(recovery: dict) -> None:
         if recovery["bytes"] < LIVE_RECOVERY_MIN_BYTES:  # ~1s at LIVE_SAMPLE_RATE_HZ mono pcm16
             recovery["pcm_path"].unlink(missing_ok=True)
             recovery["meta_path"].unlink(missing_ok=True)
-            _discard_solo_spool(_solo_spool_for_recovery(recovery))
             return
         meta = dict(recovery["meta"])
         meta.update(
@@ -5476,157 +5463,6 @@ def _recovery_spool_seconds(recovery: Optional[dict]) -> float:
     return (size - size % 2) / float(LIVE_PCM_BYTES_PER_SEC)
 
 
-#: The forwarded copy of a Solo recording, beside the archive spool. The
-#: suffix is deliberately not ``.pcm16``: that is what a crash-time
-#: promotion lists and files as a take, and this file is a filter's
-#: output, never a recording. It is deleted when the session ends, and
-#: ages out with the recovery directory if the process dies first.
-LIVE_SOLO_SPOOL_SUFFIX = ".solo.pcm"
-
-
-def _solo_spool_path(recovery: Optional[dict]) -> Optional[Path]:
-    """Where the forwarded copy of this session lives, when it can exist."""
-    if not recovery:
-        return None
-    pcm_path = recovery.get("pcm_path")
-    if pcm_path is None:
-        return None
-    return Path(pcm_path).with_suffix(LIVE_SOLO_SPOOL_SUFFIX)
-
-
-def _solo_spool_for_recovery(recovery: Optional[dict]) -> Optional[dict]:
-    """The forwarded copy as a path-only handle, for a session that is over."""
-    path = _solo_spool_path(recovery)
-    return {"path": path} if path is not None else None
-
-
-def _open_solo_spool(recovery: Optional[dict]) -> Optional[dict]:
-    """Open the spool of the bytes the gate allowed through.
-
-    The recovery pass must re-decode exactly the audio the provider was
-    given, never the room. The take on disk keeps every byte (§1.2), so
-    the gated copy needs a file of its own: the ordinary spool is what
-    crash recovery promotes to History and it must stay unfiltered.
-    """
-    path = _solo_spool_path(recovery)
-    if path is None:
-        return None
-    try:
-        handle = path.open("wb", buffering=LIVE_RECOVERY_WRITE_BUFFER_BYTES)
-    except OSError as e:
-        logger.warning(
-            "Solo could not open its forwarded spool; the recovery pass will "
-            "not re-decode this recording: %s",
-            e,
-        )
-        return None
-    return {"path": path, "file": handle, "bytes": 0, "failed": False}
-
-
-def _record_solo_chunk(spool: Optional[dict], data: bytes) -> None:
-    """Keep one chunk of the forwarded copy, over the spool's own ceiling."""
-    if spool is None or spool.get("failed") or not data:
-        return
-    handle = spool.get("file")
-    if handle is None:  # already closed: the session's audio is complete
-        return
-    chunk = bytes(data)
-    if len(chunk) % 2:
-        chunk = chunk[:-1]
-        if not chunk:
-            return
-    if spool["bytes"] >= MAX_LIVE_RECOVERY_BYTES:
-        return
-    remaining = MAX_LIVE_RECOVERY_BYTES - int(spool["bytes"])
-    if len(chunk) > remaining:
-        chunk = chunk[: remaining - (remaining % 2)]
-        if not chunk:
-            return
-    try:
-        written = handle.write(chunk)
-    except OSError as e:
-        spool["failed"] = True
-        logger.warning(
-            "Solo forwarded spool write failed; the recovery pass will not "
-            "re-decode this recording: %s",
-            e,
-        )
-        return
-    spool["bytes"] += int(written or 0)
-
-
-def _close_solo_spool(spool: Optional[dict]) -> None:
-    """Flush and close the forwarded copy before the recovery pass reads it."""
-    if spool is None:
-        return
-    handle = spool.pop("file", None)
-    if handle is None or getattr(handle, "closed", False):
-        return
-    try:
-        handle.flush()
-        try:
-            os.fsync(handle.fileno())
-        except OSError:
-            pass
-    except OSError as e:
-        spool["failed"] = True
-        logger.warning("Solo forwarded spool flush failed: %s", e)
-    finally:
-        try:
-            handle.close()
-        except OSError as e:
-            logger.warning("Solo forwarded spool close failed: %s", e)
-
-
-def _solo_spool_bytes(spool: Optional[dict]) -> bytes:
-    """The forwarded PCM, or ``b""`` when there is none to read.
-
-    ``b""`` is not an error the caller may paper over with the raw spool:
-    with Solo on, no audio is the correct answer when the gated copy is
-    missing, because the alternative is the room's voices.
-    """
-    if not spool or spool.get("failed"):
-        return b""
-    _close_solo_spool(spool)
-    path = spool.get("path")
-    if path is None:
-        return b""
-    try:
-        size = Path(path).stat().st_size
-    except OSError as e:
-        logger.warning("Solo forwarded spool not readable at finalize: %s", e)
-        return b""
-    if size > MAX_RECOVERY_READ_BYTES:
-        logger.warning(
-            "Solo forwarded spool is %d B (> %d B); skipping finalize-time "
-            "recovery for this session",
-            size,
-            MAX_RECOVERY_READ_BYTES,
-        )
-        return b""
-    try:
-        data = Path(path).read_bytes()
-    except OSError as e:
-        logger.warning("Solo forwarded spool read failed at finalize: %s", e)
-        return b""
-    if len(data) % 2:
-        data = data[:-1]
-    return data
-
-
-def _discard_solo_spool(spool: Optional[dict]) -> None:
-    """Drop the forwarded copy once the envelope has no more use for it."""
-    if not spool:
-        return
-    path = spool.get("path")
-    if path is None:
-        return
-    try:
-        Path(path).unlink(missing_ok=True)
-    except OSError as e:
-        logger.debug("Solo forwarded spool delete skipped: %s", e)
-
-
 def _finalizing_payload(budget_sec: float, expects_more: bool) -> dict:
     """The ``finalizing`` announcement, built in ONE place.
 
@@ -5640,31 +5476,6 @@ def _finalizing_payload(budget_sec: float, expects_more: bool) -> dict:
         "type": "finalizing",
         "budgetMs": int(round(max(0.0, budget_sec) * 1000)),
         "expectsMore": bool(expects_more),
-    }
-
-
-def _voice_mask_event(snapshot: "MaskState") -> dict:
-    """The ``voice-mask`` state line, built in ONE place (§5.3, §5.4).
-
-    ``withheldSec`` is audio this gate zeroed on purpose: it never
-    reached the provider, and it is still in the recording. That pair is
-    the whole reason the message exists — without it, a transcript that
-    is missing a stranger's words *because the mask worked* reads, in the
-    pane, exactly like a transcript that lost them.
-
-    ``final`` marks the report sent at stop: the counter is then the
-    recording's total and no longer moves, so the pane can say "was
-    withheld" instead of "is being withheld".
-    """
-    return {
-        "type": "voice-mask",
-        "state": str(snapshot.state),
-        "withheldSec": float(snapshot.withheld_sec),
-        "degraded": bool(snapshot.degraded),
-        "final": bool(snapshot.final),
-        #: Seconds of this take the gate has been handed: the claim needs two,
-        #: and the button counts them out loud rather than refusing silently.
-        "heardSec": round(float(snapshot.heard_sec), 1),
     }
 
 
@@ -5708,8 +5519,6 @@ async def _apply_live_recovery(
     api_key: str,
     announce: Optional[Callable[[float], None]] = None,
     announced_recovery_sec: float = 0.0,
-    solo_spool: Optional[dict] = None,
-    solo_gate: bool = False,
 ) -> dict:
     """Complete a ``final`` envelope from this backend's own audio spool.
 
@@ -5735,7 +5544,7 @@ async def _apply_live_recovery(
         else:
             evidence = evidence_from_session(session)
             stream_death_sec = session.stream_death_sec
-        return await run_recovery(
+        payload = await run_recovery(
             payload=payload,
             evidence=evidence,
             stream_death_sec=stream_death_sec,
@@ -5744,21 +5553,7 @@ async def _apply_live_recovery(
             # to be told so would put that cost on every one of them.
             # The byte count answers "how much audio is there" without
             # the read.
-            #
-            # With Solo on, the audio is the FORWARDED copy and nothing
-            # else. The archive spool in ``recovery`` is the whole room
-            # (§1.2), and re-decoding it here put every voice back into
-            # the transcript after the gate had kept it off the wire —
-            # measured 2026-12-03: an 11 s take was forwarded 57% masked,
-            # and the saved transcript was restored from the raw spool by
-            # this very call. A missing forwarded copy is answered with
-            # no audio (the envelope stays unrepaired), never with the
-            # room.
-            pcm=(
-                (lambda: _solo_spool_bytes(solo_spool))
-                if solo_gate
-                else (lambda: _recovery_spool_bytes(recovery))
-            ),
+            pcm=lambda: _recovery_spool_bytes(recovery),
             audio_sec=_recovery_spool_seconds(recovery),
             cfg=cfg,
             api_key=api_key,
@@ -5770,7 +5565,7 @@ async def _apply_live_recovery(
         logger.error(
             "live recovery failed; envelope sent unrepaired: %s", e, exc_info=True
         )
-        return payload
+    return await _apply_solo_attribution(payload, recovery, announce)
 
 
 # 1.1.25: a bound on the per-message WS send. A misbehaving / paused
@@ -5961,60 +5756,6 @@ async def _run_local_live_session(
     session = LiveSession(model_name=model, language=language)
     stop = asyncio.Event()
 
-    # ---- The gate (§3.1): the same one the provider path runs --------
-    #
-    # §3.1 puts the mask in the live receive loop, before whatever consumes
-    # the bytes. On this transport the consumer is the local pipeline rather
-    # than a socket, so the gate sits in the same place: after the recovery
-    # chunk, in front of the whisper ring. §3.5 still holds — with no
-    # profile enabled there is no object and the bytes take the old route,
-    # unchanged and unqueued.
-    #
-    # The hand-off is a queue and not a task per chunk: ``emit`` runs on the
-    # loop thread in submission order, and one consumer awaiting the queue
-    # is what keeps a refused window's silence exactly where its audio was.
-    mask_worker: Optional[MaskWorker] = None
-    mask_reports: set[asyncio.Task] = set()
-    pcm_queue: "asyncio.Queue[Optional[bytes]]" = asyncio.Queue()
-    sink: Optional[asyncio.Task] = None
-
-    def _publish_mask_state(snapshot: MaskState) -> None:
-        """Send one state line (§5.3 of COWORK_MASK). Loop thread only."""
-        try:
-            task = asyncio.get_running_loop().create_task(
-                _ws_send_json(websocket, _voice_mask_event(snapshot))
-            )
-        except RuntimeError:  # pragma: no cover - loop already gone
-            return
-        mask_reports.add(task)
-        task.add_done_callback(mask_reports.discard)
-
-    def _offer_masked(chunk: bytes) -> None:
-        pcm_queue.put_nowait(chunk)
-
-    async def pcm_sink() -> None:
-        while True:
-            chunk = await pcm_queue.get()
-            try:
-                if chunk is None:
-                    return
-                await session.append_pcm16le(chunk)
-            finally:
-                pcm_queue.task_done()
-
-    gate = recording_voice_mask()
-    if gate is not None:
-        sink = asyncio.create_task(pcm_sink(), name="ws-local-mask-sink")
-        mask_worker = MaskWorker(gate, _offer_masked, on_state=_publish_mask_state)
-        logger.info("voice-mask: on for this recording")
-
-    async def _forward_pcm(data: bytes) -> None:
-        """The one call site (§3.4): read a chunk, hand it on."""
-        if mask_worker is None:
-            await session.append_pcm16le(data)
-        else:
-            mask_worker.submit(data)
-
     async def receiver() -> None:
         try:
             while not stop.is_set():
@@ -6026,7 +5767,7 @@ async def _run_local_live_session(
                 if kind == "bytes":
                     data = msg["data"]
                     _record_recovery_chunk(recovery, data)
-                    await _forward_pcm(data)
+                    await session.append_pcm16le(data)
                     continue
                 if kind == "control":
                     if msg["payload"].get("type") == "finalize":
@@ -6084,26 +5825,6 @@ async def _run_local_live_session(
                 task.cancel()
         for task, what in ((rx, "local live receiver"), (tx, "local live transcriber")):
             await await_cancelled(task, what=what, log=logger)
-        # The gate's last window leaves here, in order and before the
-        # pipeline is asked for its tail: a byte still held when the
-        # envelope is built is the last second of the take cut off, which
-        # is §6.3's forbidden cut in a place no window test can see.
-        if mask_worker is not None:
-            try:
-                await mask_worker.close()
-                await asyncio.wait_for(pcm_queue.join(), timeout=5.0)
-                if sink is not None and not sink.done():
-                    sink.cancel()
-                    await await_cancelled(sink, what="local mask sink", log=logger)
-                if mask_reports:
-                    await asyncio.gather(*mask_reports, return_exceptions=True)
-                clear_active_voice_mask()
-                if mask_worker.degraded:
-                    logger.warning(
-                        "voice-mask: forwarded unmasked after falling behind"
-                    )
-            except Exception as e:  # noqa: BLE001 — the take outranks the gate
-                logger.warning("voice-mask: final flush incomplete: %s", e)
         # Best-effort final emit in case transcriber missed the tail.
         # Bounded (BUG-69): maybe_transcribe(force=True) awaits any
         # in-flight pass, and a wedged inference thread has no internal
@@ -6128,46 +5849,45 @@ async def _run_local_live_session(
         # and trigger an unnecessary recovery REST round-trip on every
         # local-provider stop.
         final_state = session.finalize_envelope()
-        await _ws_send_json(
-            websocket,
-            live_final_envelope(
-                source=LOCAL_ASSIST_SOURCE,
-                text=final_state["text"],
-                segments=final_state["segments"],
-                duration_sec=final_state["duration_sec"],
-                # How far a decoder reported. For the local assist that
-                # is exactly its covered window: everything it emitted
-                # came out of a Whisper pass, never an interim.
-                covered_end_sec=final_state["covered_sec"],
-                streamed_sec=final_state["total_sec"],
-                # ``uncoveredSpeechSec`` is left at its "nothing to
-                # report" value on purpose: it means "seconds where the
-                # provider's own INTERIMS recognised speech no final
-                # covered", and the local assist has no interims. What
-                # this transport genuinely knows about its gaps is in
-                # ``coverage`` below — the report the renderer's
-                # adoption policy actually reads.
-                # Coverage truth for this session. ``complete`` certifies
-                # that every captured second reached the model, which lets
-                # the frontend adopt this transcript instead of paying for
-                # a full re-transcription of the saved recording. See
-                # ``LiveSession.finalize_envelope`` for the definition.
-                #
-                # B-038: these five numbers used to be FLAT keys on this
-                # envelope and on no other, which is what made ``final``
-                # three shapes instead of one. They are one report about
-                # one transport, so they travel as one object — and the
-                # transports that have no windows send ``null``, not
-                # nothing.
-                coverage=live_coverage(
-                    complete=final_state["complete"],
-                    covered_sec=final_state["covered_sec"],
-                    total_sec=final_state["total_sec"],
-                    dropped_sec=final_state["dropped_sec"],
-                    uncovered_tail_sec=final_state["uncovered_tail_sec"],
-                ),
+        final_payload = live_final_envelope(
+            source=LOCAL_ASSIST_SOURCE,
+            text=final_state["text"],
+            segments=final_state["segments"],
+            duration_sec=final_state["duration_sec"],
+            # How far a decoder reported. For the local assist that
+            # is exactly its covered window: everything it emitted
+            # came out of a Whisper pass, never an interim.
+            covered_end_sec=final_state["covered_sec"],
+            streamed_sec=final_state["total_sec"],
+            # ``uncoveredSpeechSec`` is left at its "nothing to
+            # report" value on purpose: it means "seconds where the
+            # provider's own INTERIMS recognised speech no final
+            # covered", and the local assist has no interims. What
+            # this transport genuinely knows about its gaps is in
+            # ``coverage`` below — the report the renderer's
+            # adoption policy actually reads.
+            # Coverage truth for this session. ``complete`` certifies
+            # that every captured second reached the model, which lets
+            # the frontend adopt this transcript instead of paying for
+            # a full re-transcription of the saved recording. See
+            # ``LiveSession.finalize_envelope`` for the definition.
+            #
+            # B-038: these five numbers used to be FLAT keys on this
+            # envelope and on no other, which is what made ``final``
+            # three shapes instead of one. They are one report about
+            # one transport, so they travel as one object — and the
+            # transports that have no windows send ``null``, not
+            # nothing.
+            coverage=live_coverage(
+                complete=final_state["complete"],
+                covered_sec=final_state["covered_sec"],
+                total_sec=final_state["total_sec"],
+                dropped_sec=final_state["dropped_sec"],
+                uncovered_tail_sec=final_state["uncovered_tail_sec"],
             ),
         )
+        final_payload = await _apply_solo_attribution(final_payload, recovery)
+        await _ws_send_json(websocket, final_payload)
 
 
 # The longest a connect can legitimately take: the open timeout plus one
@@ -6835,17 +6555,6 @@ async def _run_deepgram_live_session(
             # kept (marked above) for the renderer's own recovery (BW-11).
             logger.info("ws deepgram: client gone before finalize; recovery skipped")
             return
-        # No gate ran: the connect failed before the receive loop built
-        # one, so this spool is the whole room. With Solo on it must not
-        # be decoded — a transcript of everyone is worse than none, and
-        # the saved audio stays the owner's to re-transcribe deliberately.
-        solo_enabled = VOICE_PROFILES.enabled_slot() is not None
-        if solo_enabled:
-            logger.warning(
-                "ws deepgram: connect failed with Solo on; the archive spool "
-                "holds the whole room, so this take is not re-decoded and has "
-                "no transcript (the saved audio is untouched)"
-            )
         final_payload = await _apply_live_recovery(
             payload=final_payload,
             session=None,
@@ -6853,7 +6562,6 @@ async def _run_deepgram_live_session(
             cfg=dg_cfg,
             api_key=api_key,
             announce=lambda budget: _send_finalizing(budget, True),
-            solo_gate=solo_enabled,
         )
         # Every ``finalizing`` announcement reaches the renderer BEFORE
         # the envelope it bounds (BW-12).
@@ -6976,12 +6684,6 @@ async def _run_deepgram_live_session(
     pending_since: Optional[float] = None
     send_dropped_warned = False
 
-    #: The bytes this recording is allowed to reach a provider with, kept
-    #: beside the archive spool. The recovery pass re-decodes THIS, so a
-    #: window Solo refused cannot come back into the transcript through
-    #: the repair path. Opened only when a gate exists (see below).
-    solo_spool: Optional[dict] = None
-
     def _offer_pcm(data: bytes) -> None:
         """Hand captured audio to the sender. Never awaits, never blocks.
 
@@ -6997,10 +6699,6 @@ async def _run_deepgram_live_session(
         nonlocal send_dropped_bytes, swap_undelivered_bytes
         if not data:
             return
-        # Before the queue: audio dropped at the bound was never heard by
-        # the provider and the recovery pass is exactly what repairs that
-        # — but only with the gated copy, never the room's.
-        _record_solo_chunk(solo_spool, data)
         if (
             warm_probe_active
             and warm_probe_armed_at is None
@@ -7023,48 +6721,6 @@ async def _run_deepgram_live_session(
                 "— upstream is not accepting writes",
                 queued_bytes,
             )
-
-    # ---- The gate (§3.1): after the recovery chunk, before the queue ----
-    #
-    # ``None`` is the whole of "off" (§3.4): no object, no copy, no filter
-    # that runs and returns its input. Everything below then calls
-    # ``_offer_pcm`` exactly as it always did, on the same byte count.
-    #
-    # When a profile is enabled the gate owns the bytes between the
-    # renderer and the send queue, and it does so on one thread — one
-    # judgement of a 2 s window is 26 ms of the 50 ms hop, so inline work
-    # here would block this loop for half of every hop (§3.2's "one owner
-    # of time" is also why it is not in the sender).
-    mask_worker: Optional[MaskWorker] = None
-    # Reports are fire-and-forget frames on the socket this handler
-    # already owns: kept referenced until sent (asyncio holds only a weak
-    # reference to a task), and drained before the envelope below so the
-    # last state line is always in front of ``final``.
-    mask_reports: set[asyncio.Task] = set()
-
-    def _publish_mask_state(snapshot: MaskState) -> None:
-        """Send one state line (§5.3). Always on the loop thread."""
-        try:
-            task = asyncio.get_running_loop().create_task(
-                _ws_send_json(websocket, _voice_mask_event(snapshot))
-            )
-        except RuntimeError:  # pragma: no cover - loop already gone
-            return
-        mask_reports.add(task)
-        task.add_done_callback(mask_reports.discard)
-
-    gate = recording_voice_mask()
-    if gate is not None:
-        mask_worker = MaskWorker(gate, _offer_pcm, on_state=_publish_mask_state)
-        solo_spool = _open_solo_spool(recovery)
-        logger.info("voice-mask: on for this recording")
-
-    def _forward_pcm(data: bytes) -> None:
-        """The one call site (§3.4): read a chunk, hand it on."""
-        if mask_worker is None:
-            _offer_pcm(data)
-        else:
-            mask_worker.submit(data)
 
     async def _flush_frame(buf: bytearray, size: int) -> None:
         nonlocal pending_since, warm_replay_dropped
@@ -7302,7 +6958,7 @@ async def _run_deepgram_live_session(
     if preconnect_dropped_bytes:
         session.note_undelivered_audio(preconnect_dropped_bytes)
     for _chunk in pending_frames:
-        _forward_pcm(_chunk)
+        _offer_pcm(_chunk)
     pending_frames.clear()
 
     if preconnect_disconnected:
@@ -7317,9 +6973,7 @@ async def _run_deepgram_live_session(
         bytes_received += len(data)
         _record_recovery_chunk(recovery, data)
         if not _upstream_dead():
-            # Solo sits between the frame and the wire: when a gate exists,
-            # what it withholds never reaches the provider.
-            _forward_pcm(data)
+            _offer_pcm(data)
 
     async def _drain_finalize_tail(payload: dict) -> None:
         """C1/C2: drain in-flight binary frames on ``finalize``.
@@ -7494,33 +7148,6 @@ async def _run_deepgram_live_session(
         await cancel_and_await(warm_probe, what="deepgram warm probe", log=logger)
         warm_swap_requested = False
 
-        # §7.3's other half: the gate holds one window, so the recording's
-        # last two seconds are still inside it when the receiver stops.
-        # Flushing here — before the sentinel, which is what makes the
-        # stop's ordering a property of the queue — puts them behind
-        # every byte already forwarded and in front of ``Finalize``, so
-        # the tail is neither cut nor sent to a socket that has closed.
-        if mask_worker is not None:
-            try:
-                await mask_worker.close()
-            except Exception as e:  # pragma: no cover - teardown is best-effort
-                logger.warning("voice-mask: flush on finalize failed: %s", e)
-            # After close: every forwarded hop has reached ``_offer_pcm``,
-            # so the forwarded copy is complete and safe to read.
-            _close_solo_spool(solo_spool)
-            clear_active_voice_mask()
-            if mask_worker.degraded:
-                logger.warning(
-                    "voice-mask: this recording was forwarded unmasked after "
-                    "the gate fell behind"
-                )
-            # ``close`` reports the recording's total synchronously, and
-            # that report is one frame to send: awaiting it here is what
-            # makes "how much was withheld" ordered before the envelope
-            # that is about to say what arrived (§5.3).
-            if mask_reports:
-                await asyncio.gather(*tuple(mask_reports), return_exceptions=True)
-
         # Finalize must reach Deepgram AFTER every byte the renderer
         # sent (audit §3.6). The receiver has now stopped, so everything
         # it captured is already in the queue; the sentinel goes in
@@ -7670,7 +7297,6 @@ async def _run_deepgram_live_session(
             # retained (marked) for the renderer's own recovery (BW-11).
             _mark_recovery_error(recovery)
             logger.info("ws deepgram: client gone before the envelope; recovery skipped")
-            _discard_solo_spool(solo_spool)
         else:
             final_payload = await _apply_live_recovery(
                 payload=final_payload,
@@ -7680,16 +7306,12 @@ async def _run_deepgram_live_session(
                 api_key=api_key,
                 announce=_announce_recovery_extension,
                 announced_recovery_sec=announced_recovery_sec,
-                # The repair pass reads the gate's own output, not the room.
-                solo_spool=solo_spool,
-                solo_gate=gate is not None,
             )
             # Envelope out FIRST (C4) — everything below is teardown the
             # client no longer waits on — and after every ``finalizing``
             # announcement it bounds (BW-12).
             await _join_finalizing_sends()
             await _ws_send_json(websocket, final_payload)
-            _discard_solo_spool(solo_spool)
 
         try:
             await session.shutdown(wait_timeout=3.0)
@@ -8885,169 +8507,189 @@ def disable_cli_access(request: Request, _auth: None = Depends(_require_api_auth
     return _cli_status_payload(request)
 
 
-# ── Solo: the owner's voice, extracted from the room (docs/SOLO.md) ──────────
+# ── Solo: the owner's words only, decided after transcription (docs/SOLO.md) ──
 #
-# A slot is a name, a PS4 embedding and the WAV it came from. The only way one
-# is made is the "That is me" press during a take (`/api/voice/claim`, then
-# `/api/voice/claim/save`); the recording reads `enabled()` and never asks
-# these routes.
+# The owner's one voice is learned only by the feedback press: select your own
+# words, press the hotkey, many times (`/api/voice/feedback`). Each press keeps
+# the take as a training take (`TRAINING_SET`), and the anchors are derived
+# from those. A take is then transcribed whole and `_apply_solo_attribution`
+# drops the other voices.
 
 VOICE_PROFILES = VoiceProfileStore()
-
-#: Seconds of a take a press needs before it means anything.
-CLAIM_MIN_SECONDS = 2.0
-
-#: What the current claim learned, so the name step stores the same voice:
-#: ``{"pcm": bytes, "embedding": ndarray}``.
-_ACTIVE_VOICE_CLAIM: list[Any] = [None]
-
-#: The extractor of the recording that is running, so one press can tell it
-#: whose voice is whose. Set by ``recording_voice_mask``, cleared when the take
-#: stops: a claim about one recording must not outlive it.
-_ACTIVE_VOICE_MASK: Optional[voice_extract.VoiceExtractor] = None
+TRAINING_SET = voice_feedback.TrainingSet(DATA_DIR / "voice_feedback")
+_FEEDBACK_DRAIN: list[Optional["asyncio.Task[None]"]] = [None]
 
 
-def _voice_profiles_payload() -> dict[str, Any]:
-    return {
-        # Seven entries always, ``None`` where a slot is empty: a list that
-        # shrinks is how a UI ends up renumbering slots under a finger.
-        "slots": [
-            {"slot": p.slot, "name": p.name, "created_at": p.created_at} if p else None
-            for p in VOICE_PROFILES.slots()
-        ],
-        "enabled_slot": VOICE_PROFILES.enabled_slot(),
-        "model_available": voice_extract.models_present(),
-        "model_name": "tse_ps4_*.onnx",
-    }
+def _unattributable(segments: list[dict]) -> bool:
+    """A segment with text and no word times cannot be told apart."""
+    return any(seg.get("text") and not seg.get("words") for seg in segments)
 
 
-@app.get("/api/voice/profiles")
-def get_voice_profiles(_auth: None = Depends(_require_api_auth)):
-    return _voice_profiles_payload()
+async def _apply_solo_attribution(
+    payload: dict,
+    recovery: Optional[dict],
+    announce: Optional[Callable[[float], None]] = None,
+) -> dict:
+    """Drop the other voices from a finished ``final`` envelope.
 
-
-@app.post("/api/voice/profiles/{slot}/enable")
-def enable_voice_profile(slot: int, _auth: None = Depends(_require_api_auth)):
+    With Solo off this is the identity. With Solo on, the take's own spool
+    is the audio and every word is kept or dropped by
+    ``voice_attribution.attribute``; ``text`` is rebuilt from the segments
+    that remain. Whatever goes wrong, the transcript is left whole and
+    ``stats.solo.failed`` says so: the owner never loses a word to a crash.
+    """
+    voice = VOICE_PROFILES.voice()
+    segments = [dict(seg) for seg in payload.get("segments") or []]
+    words = [w for seg in segments for w in seg.get("words") or []]
+    if not voice.solo:
+        _stash_take_words(recovery, words)
+        return payload
+    solo = {"removedWords": 0, "overlapWords": 0, "failed": False}
+    anchors, negatives = await asyncio.to_thread(TRAINING_SET.banks)
+    if not anchors:
+        solo["unlearned"] = True
+    out = dict(payload)
     try:
-        VOICE_PROFILES.set_enabled(slot)
-    except ProfileError as e:
-        raise HTTPException(status_code=400, detail=_safe_error_text(e)) from None
-    return _voice_profiles_payload()
+        if _unattributable(segments):
+            raise voice_attribution.AttributionError("the segments carry no word times")
+        if words:
+            pcm = await asyncio.to_thread(_recovery_spool_bytes, recovery)
+            if not pcm:
+                raise voice_attribution.AttributionError("the take's audio is not readable")
+            if announce is not None:
+                # The renderer waits as long as it is told; untold, it gives
+                # up at its default ceiling and saves a transcript of everyone.
+                announce(
+                    voice_attribution.BUDGET_FIXED_SEC
+                    + voice_attribution.BUDGET_SEC_PER_AUDIO_SEC * len(pcm) / LIVE_PCM_BYTES_PER_SEC
+                )
+            result = await asyncio.to_thread(
+                voice_attribution.judge,
+                words,
+                pcm,
+                anchors,
+                negatives,
+            )
+            overlap = result.overlap or [False] * len(words)
+            solo["overlapWords"] = sum(overlap)
+            solo["removedWords"] = sum(not k for k in result.keep) - solo["overlapWords"]
+            if result.overlap_failed:
+                solo["overlapFailed"] = True
+            _stash_take_words(
+                recovery,
+                words,
+                ["overlap" if o else "owner" if k else "other" for k, o in zip(result.keep, overlap)],
+            )
+            flags = iter(result.keep)
+            kept_segments = []
+            for seg in segments:
+                kept = [w for w in seg.get("words") or [] if next(flags)]
+                if len(kept) != len(seg.get("words") or []):
+                    seg["words"] = kept
+                    seg["text"] = " ".join(str(w.get("word") or "") for w in kept)
+                if seg.get("text"):
+                    kept_segments.append(seg)
+            out["segments"] = kept_segments
+            out["text"] = join_segment_texts(kept_segments)
+            out["durationSec"] = round(max((float(s.get("end") or 0.0) for s in kept_segments), default=0.0), 3)
+    except Exception as e:  # noqa: BLE001 - the take outranks the filter
+        logger.warning("solo: attribution failed, transcript kept whole: %s", e, exc_info=True)
+        _stash_take_words(recovery, words)
+        return {
+            **payload,
+            "stats": {
+                **(payload.get("stats") or {}),
+                "solo": {"removedWords": 0, "overlapWords": 0, "failed": True},
+            },
+        }
+    out["stats"] = {**(payload.get("stats") or {}), "solo": solo}
+    return out
 
 
-@app.post("/api/voice/disable")
-def disable_voice_profiles(_auth: None = Depends(_require_api_auth)):
-    """Keep nobody: Solo is off."""
-    VOICE_PROFILES.set_enabled(None)
-    return _voice_profiles_payload()
-
-
-@app.delete("/api/voice/profiles/{slot}")
-def delete_voice_profile(slot: int, _auth: None = Depends(_require_api_auth)):
-    VOICE_PROFILES.delete(slot)
-    return _voice_profiles_payload()
-
-
-@app.post("/api/voice/claim")
-def claim_voice_for_recording(_auth: None = Depends(_require_api_auth)):
-    """Tell the running extractor which voice is the owner's, from the last seconds."""
-    extractor = _ACTIVE_VOICE_MASK
-    if extractor is None:
-        raise HTTPException(status_code=400, detail="no recording is running with the extraction models")
-    audio = extractor.claim_audio(10.0)
-    heard = len(audio) / (LIVE_SAMPLE_RATE_HZ * 2)
-    if len(audio) < CLAIM_MIN_SECONDS * LIVE_SAMPLE_RATE_HZ * 2:
-        raise HTTPException(
-            status_code=400,
-            detail=f"heard {heard:.1f} s of this take - the press needs {CLAIM_MIN_SECONDS:.0f} s, keep speaking",
+def _stash_take_words(
+    recovery: Optional[dict], words: list[dict], verdicts: Optional[list[str]] = None
+) -> None:
+    """Hold the take's words for the recording's words sidecar (Part 2 of docs/SOLO.md)."""
+    try:
+        voice_feedback.stash_take_words(
+            str((recovery or {}).get("session_id") or ""),
+            voice_feedback.take_words(words, verdicts),
         )
-    embedding = extractor.embed(audio)
-    if embedding is None:
-        raise HTTPException(status_code=400, detail="no voice was heard in those seconds")
-    extractor.claim(embedding)
-    _ACTIVE_VOICE_CLAIM[0] = {"pcm": bytes(audio), "embedding": embedding}
-    logger.info("voice claimed for the running recording")
-    return {"claimed": True, "seconds": round(heard, 1)}
+    except Exception as e:  # noqa: BLE001 - the take outranks its sidecar
+        logger.warning("solo: the take's words were not kept for a sidecar: %s", e)
 
 
-@app.post("/api/voice/claim/save")
-def save_claimed_voice(
-    payload: dict = Body(default={}),
+async def _drain_voice_feedback() -> None:
+    learned = await asyncio.to_thread(voice_feedback.drain, TRAINING_SET)
+    if learned is not None:
+        logger.info("voice feedback: +%.1f s of the owner, +%.1f s of others", learned.owner_sec, learned.other_sec)
+
+
+def _kick_voice_feedback_drain() -> None:
+    """Work the queue off in the background, one drain at a time."""
+    running = _FEEDBACK_DRAIN[0]
+    if running is None or running.done():
+        _FEEDBACK_DRAIN[0] = asyncio.get_running_loop().create_task(
+            _drain_voice_feedback(), name="voice-feedback"
+        )
+
+
+@app.get("/api/voice")
+def get_voice(_auth: None = Depends(_require_api_auth)):
+    return {"solo": VOICE_PROFILES.voice().solo, **TRAINING_SET.status()}
+
+
+@app.post("/api/voice/solo")
+def set_voice_solo(payload: dict = Body(default_factory=dict), _auth: None = Depends(_require_api_auth)):
+    on = payload.get("on")
+    if not isinstance(on, bool):
+        raise HTTPException(status_code=400, detail="on must be true or false")
+    VOICE_PROFILES.set_solo(on)
+    return get_voice()
+
+
+@app.delete("/api/voice")
+def forget_voice(_auth: None = Depends(_require_api_auth)):
+    """Forget what was learned: the whole training set."""
+    TRAINING_SET.clear()
+    return get_voice()
+
+
+@app.delete("/api/voice/training/{training_id}")
+def reset_training_marks(training_id: str, _auth: None = Depends(_require_api_auth)):
+    """Reset a recording's marks: remove its training take, so it can be marked again."""
+    if not TRAINING_SET.remove(training_id):
+        raise HTTPException(status_code=404, detail="training take not found")
+    return get_voice()
+
+
+@app.post("/api/voice/feedback")
+async def mark_selection_as_mine(
+    payload: dict = Body(default_factory=dict),
     _auth: None = Depends(_require_api_auth),
 ):
-    """Store the voice just claimed under a name, enable it, keep its WAV."""
-    import wave
+    """"This is mine": the selected words are the owner's, in the take they came from.
 
-    claim = _ACTIVE_VOICE_CLAIM[0]
-    if not claim:
-        raise HTTPException(
-            status_code=400,
-            detail="no voice has been claimed in this recording yet - press That is me first",
-        )
-    name = " ".join(str(payload.get("name") or "").split())[:NAME_MAX_CHARS]
-    if not name:
-        raise HTTPException(status_code=400, detail="a track needs a name")
-    taken = set(VOICE_PROFILES.profiles())
-    slot = next((index for index in range(1, SLOTS + 1) if index not in taken), None)
-    if slot is None:
-        raise HTTPException(
-            status_code=409,
-            detail=f"all {SLOTS} tracks are full - remove one in Settings first",
-        )
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    path = VOICE_PROFILES.captures_dir / f"slot{slot}-{stamp}.wav"
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        pcm = claim["pcm"]
-        with wave.open(str(path), "wb") as handle:
-            handle.setnchannels(1)
-            handle.setsampwidth(2)
-            handle.setframerate(LIVE_SAMPLE_RATE_HZ)
-            handle.writeframes(pcm[: len(pcm) - len(pcm) % 2])
-        VOICE_PROFILES.save(slot, name, claim["embedding"], capture=str(path))
-        VOICE_PROFILES.set_enabled(slot)
-    except OSError as e:
-        raise HTTPException(
-            status_code=500, detail=f"the voice sample could not be kept: {_safe_error_text(e)}"
-        ) from None
-    except ProfileError as e:
-        raise HTTPException(status_code=400, detail=_safe_error_text(e)) from None
-    logger.info("claimed voice saved as track %s (%r)", slot, name)
-    saved = _voice_profiles_payload()
-    saved["saved_slot"] = slot
-    return saved
-
-
-def clear_active_voice_mask() -> None:
-    """The take ended: a claim about one recording must not outlive it."""
-    global _ACTIVE_VOICE_MASK
-    _ACTIVE_VOICE_MASK = None
-    _ACTIVE_VOICE_CLAIM[0] = None
-
-
-def recording_voice_mask() -> Optional[voice_extract.VoiceExtractor]:
-    """The extractor for the recording that is starting, or ``None`` without the models.
-
-    With the models there is always one, so a press can make the first voice:
-    Solo off passes the stream through untouched until "That is me", Solo on
-    extracts the enabled voice from the first byte.
+    The take joins the training set; one the owner already marked gets the new
+    marks added and becomes the newest. It works with Solo off too, so a take
+    can be fixed before Solo is turned back on.
     """
-    global _ACTIVE_VOICE_MASK
-    profile = VOICE_PROFILES.enabled()
-    if not voice_extract.models_present():
-        if profile is not None:
-            logger.warning(
-                "voice-mask: Solo is on but the extraction models are not in %s; "
-                "this recording is forwarded unmasked",
-                voice_extract.model_dir(),
-            )
-        _ACTIVE_VOICE_MASK = None
-        return None
-    _ACTIVE_VOICE_MASK = voice_extract.VoiceExtractor(
-        voice_extract.TargetSpeakerModel(threads=3),
-        profile.as_vector() if profile is not None else None,
-    )
-    return _ACTIVE_VOICE_MASK
+    selection = str(payload.get("selection") or "")[:20_000]
+    roots = _recordings_scan_dirs(_resolve_recordings_dir())
+    paths = await asyncio.to_thread(voice_feedback.sidecars, roots)
+    found = await asyncio.to_thread(voice_feedback.find_take, selection, TRAINING_SET, paths)
+    if found is None:
+        return {"queued": False, "reason": "no recording holds those words"}
+    if found.training is not None:
+        await asyncio.to_thread(TRAINING_SET.remark, found.training, found.marks)
+    else:
+        stem = found.sidecar.name[: -len(voice_feedback.WORDS_SUFFIX)]
+        audio = _recording_audio_path(f"{stem}.txt", target_dir=found.sidecar.parent)
+        if audio is None or audio.suffix.lower() != ".wav":
+            return {"queued": False, "reason": "that recording's audio is no longer saved"}
+        await asyncio.to_thread(TRAINING_SET.add, audio, found.words, found.marks)
+    _kick_voice_feedback_drain()
+    return {"queued": True, "words": len(found.marks)}
 
 
 @app.get("/api/config")
@@ -9616,6 +9258,8 @@ def _delete_all_recordings_sync() -> dict:
                 continue
             audio_path = _recording_audio_path(p.name, target_dir=d)
             screens_path = screen_sessions.recording_screens_dir(d, p.stem)
+            words_path = voice_feedback.sidecar_path(d, p.stem)
+            words_path = words_path if words_path.is_file() else None
             # Every medium is moved aside under a ``.tmp-<hex>`` name
             # BEFORE the transcript goes, so a failure anywhere up to the
             # transcript's unlink puts all of it back (S-06/BM-11). The
@@ -9625,7 +9269,7 @@ def _delete_all_recordings_sync() -> dict:
             # recording was counted deleted.
             moved_aside: list[tuple[Path, Path]] = []
             try:
-                for original in (audio_path, screens_path):
+                for original in (audio_path, screens_path, words_path):
                     if original is None:
                         continue
                     aside = original.with_name(f"{original.name}.tmp-{uuid.uuid4().hex}")
@@ -9732,6 +9376,8 @@ def _read_recording_payload(p: "Path", target_dir: Optional["Path"] = None) -> d
         # ``_resolve_recordings_dir()`` and reporting has_audio=false
         # for every entry in custom archives.
         **_recording_audio_payload(p.name, target_dir=archive_dir),
+        # Solo's original view: the take's every word is filed beside it.
+        "has_words": voice_feedback.sidecar_path(archive_dir, p.stem).is_file(),
         # Screen mode: the screenshot file names, in shot order, served by
         # GET /api/recordings/{name}/screens/{file}. Empty for any other
         # recording.
@@ -9755,6 +9401,27 @@ async def get_recording(
     target_dir = _resolve_recordings_target_dir(archive_dir, create=False) if str(archive_dir or "").strip() else None
     p = _recording_path_or_404(recording_name, target_dir=target_dir)
     return await asyncio.to_thread(_read_recording_payload, p, target_dir)
+
+
+@app.get("/api/recordings/{recording_name}/words")
+def get_recording_words(
+    recording_name: str,
+    archive_dir: str = "",
+    _auth: None = Depends(_require_api_auth),
+):
+    """The original view: every word of the take with Solo's verdict, and the
+    words the owner marked when the recording is in the training set."""
+    target_dir = _resolve_recordings_target_dir(archive_dir, create=False) if str(archive_dir or "").strip() else None
+    p = _recording_path_or_404(recording_name, target_dir=target_dir)
+    words = voice_feedback.read_sidecar(voice_feedback.sidecar_path(p.parent, p.stem))
+    if not words:
+        raise HTTPException(status_code=404, detail="recording words not found")
+    take = TRAINING_SET.find(words)
+    return {
+        "words": words,
+        "marked": list(take.marks) if take else [],
+        "trainingId": take.id if take else None,
+    }
 
 
 def _recording_audio_file_or_404(recording_name: str, archive_dir: str) -> Path:
@@ -10292,6 +9959,15 @@ async def _save_recording_audio_source(
         # backup only survives here on the happy path (no rollback).
         if save_completed and audio_backup is not None and audio_backup.exists():
             _best_effort_unlink(audio_backup, context="recording audio backup cleanup")
+    # A live take's words (and Solo's verdict on each) go beside it, named by
+    # the recording's own stem so whatever follows the recording follows them.
+    take_words = voice_feedback.pop_take_words(str(live_session_id or "").strip())
+    if take_words:
+        try:
+            await asyncio.to_thread(voice_feedback.write_sidecar, target_dir, stem, take_words)
+        except OSError as e:
+            logger.warning("recording save: the words sidecar was not written: %s", e)
+
     def _file_the_saved_recording() -> tuple[Optional[dict[str, Any]], str, int]:
         # Same thread rule as above (BM-12): moving screenshots (a copy
         # across volumes), the retention scan of the whole folder and the

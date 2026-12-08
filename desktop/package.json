@@ -79,6 +79,7 @@
       "private-log.js",
       "renderer-epoch.js",
       "shortcut-runtime.js",
+      "selection-feedback.js",
       "capsule-geometry.js",
       "capsule-wave-scroll.js",
       "capsule-power.js",

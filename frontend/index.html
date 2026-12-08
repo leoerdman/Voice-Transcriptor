@@ -330,10 +330,8 @@
             <!--
               Solo's one control: the same button Rec is, beside it, because
               both answer "what does the next take do". Pressing it keeps one
-              voice and silences the rest (§5.1); with nothing learned it is
-              still pressable — the press is what sends the user to the card,
-              where the six seconds are explained, because a control that
-              disables itself is one nobody can ask.
+              voice: the take is transcribed whole and the other voices are
+              dropped from the transcript afterwards.
             -->
             <div class="top-item top-item-solo" id="soloItem" hidden>
               <span class="lbl">Solo</span>
@@ -350,15 +348,6 @@
                   aria-pressed="false" title="Start recording">
                   <span class="record-toggle-dot" aria-hidden="true"></span>
                   <span class="record-toggle-label" id="recordToggleLabel">Record</span>
-                </button>
-                <!--
-                  One fact no inference on this desk can supply: which of the two
-                  voices is the owner's. It lives beside Record, not inside the
-                  live preview: with the preview switched off - which is how the
-                  desk is usually used - a button in there is a button nobody sees.
-                -->
-                <button type="button" class="btn btn-sm" id="voiceClaimBtn" hidden>
-                  That is me — keep my voice
                 </button>
               </div>
             </div>
@@ -378,28 +367,11 @@
               </div>
             </div>
             <!--
-              Solo's one-time call. Nothing learned is no button at all — a
-              control that can only send the user somewhere else is a control
-              that did nothing — so the feature is met here instead, once: the
-              line says what it does and what it costs, Learn opens the card
-              that records a voice, and either press ends the call for good.
-              The text is written at boot from ./src/solo-invite, so the
-              sentence and the flag have one home.
+              What Solo did to the take just stopped: the words of other voices
+              it removed, or that it could not tell. Written by ./src/solo-note
+              (empty text means nothing to say).
             -->
-            <div class="solo-invite" id="soloInvite" hidden>
-              <span class="solo-invite-text" id="soloInviteText"></span>
-              <button class="btn btn-ghost solo-invite-learn" id="soloInviteLearnBtn" type="button">Show me</button>
-              <button class="btn btn-ghost solo-invite-not-now" id="soloInviteDismissBtn" type="button">Not now</button>
-            </div>
-            <!--
-              §5.3/§5.4: a refused voice is drawn, never silent. Solo
-              zeroes a window in the copy that goes to the provider, which
-              in the transcript looks exactly like speech the app lost —
-              this line is what tells the two apart, and the only writer
-              is ./src/voice-mask-note (empty text means nothing to say,
-              so the pane carries no permanent chrome).
-            -->
-            <div class="pane-note" id="voiceMaskNote" hidden></div>
+            <div class="pane-note" id="soloNote" hidden></div>
             
             <!--
               What the microphone hears: the spectrum moves for anybody in the
@@ -631,6 +603,14 @@
                   aria-label="Reveal saved file in folder" title="Reveal saved file in folder" hidden>
                   Reveal in folder
                 </button>
+                <button class="btn btn-ghost" id="recordingOriginalBtn" type="button" aria-pressed="false"
+                  title="Show every word of the take, including the ones Solo dropped" hidden>
+                  Original
+                </button>
+                <button class="btn btn-ghost" id="recordingResetMarksBtn" type="button"
+                  title="Forget the words you marked as yours in this take" hidden>
+                  Reset marks
+                </button>
                 <button class="icon-btn" id="recordingCopyBtn" type="button" aria-label="Copy recording text"
                   title="Copy">
                   <span class="copy-ico" aria-hidden="true"></span>
@@ -857,11 +837,9 @@
             </div>
           </div>
           <!--
-            Solo (§5.1, §7.4). One row per learned track, a switch and a Forget
-            for each — and nothing that records. A track is made from a take
-            the owner claimed with "That is me", never from this card: a profile
-            learned away from a take comes through another audio channel, which
-            is exactly what kept Solo from recognising its own owner.
+            Solo. One switch, what has been learned, and Forget. The voice is
+            learned only by the feedback press: select your own words and press
+            the hotkey, many times. Nothing here records.
           -->
           <div class="card card-voice">
             <div class="card-header">
@@ -870,36 +848,21 @@
               </div>
             </div>
             <div class="field-stack">
+              <label class="toggle-inline">
+                <span>Keep only my voice</span>
+                <input id="voiceSoloSwitch" type="checkbox" disabled />
+              </label>
               <!-- Written by renderVoiceMask(); "Checking…" is the one frame
                    before the store answers. -->
               <p class="settings-note" id="voiceProfilesNote">Checking…</p>
-              <!--
-                The script, and the only text in the app the user is expected
-                to read out loud. Above the rows on purpose: the card reads as
-                "this is what a press will ask of you" before it reads as a
-                list of voices, and it is visible before anything is fetched.
-              -->
-                            <!--
-                One action on this card: name the voice, learn it from the newest
-                recording. No dropdown, no prompt, nothing on another screen.
-              -->
-                            <!--
-                The rows below are the tracks Solo knows. This card does not
-                record: a track is made by pressing “That is me” while the take
-                that will be judged is running, so the voice it learns came
-                through the same microphone and the same processing.
-              -->
-              <div class="voice-slots" id="voiceProfileSlots" role="list"></div>
-              <!--
-                The recording indication, while an enrolment is really
-                recording: the window's own dot (`.record-toggle-dot`, red and
-                pulsing with `is-recording`) and a countdown, so a press is
-                never a frozen card with no evidence the microphone is open.
-                aria-live: the countdown changes once a second and a screen
-                reader should hear where it is.
-              -->
+              <p class="settings-note" id="voiceLearned"></p>
+              <p class="settings-note" id="voiceHint">Select your words and press
+                <span class="shortcut-keys" id="voiceHotkey"></span>. Solo learns your voice over many presses.</p>
               <div class="settings-save-status settings-save-status-warning" id="voiceProfilesError"
                 hidden></div>
+            </div>
+            <div class="btn-row">
+              <button class="btn btn-ghost" id="voiceForgetBtn" type="button" disabled>Forget</button>
             </div>
           </div>
           <div class="card card-recordings">
@@ -969,6 +932,12 @@
               <label class="field">
                 <span class="lbl">Paste (click to change)</span>
                 <button class="shortcut-btn" id="shortcutPaste" type="button" data-shortcut-id="paste">
+                  <span class="shortcut-keys"></span>
+                </button>
+              </label>
+              <label class="field">
+                <span class="lbl">This is mine — select words in a transcript, press this, and Solo learns your voice from them</span>
+                <button class="shortcut-btn" id="shortcutFeedback" type="button" data-shortcut-id="feedback">
                   <span class="shortcut-keys"></span>
                 </button>
               </label>

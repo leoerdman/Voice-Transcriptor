@@ -4,11 +4,13 @@
       "record": "Alt+Left",
       "paste": "Alt+Shift+V",
       "screen": "Alt+Right",
-      "screenShot": "`"
+      "screenShot": "`",
+      "feedback": "Alt+Up"
     },
     "default": {
       "record": "Control+Alt+Shift+R",
-      "paste": "Control+Alt+Shift+V"
+      "paste": "Control+Alt+Shift+V",
+      "feedback": "Control+Alt+Shift+F"
     }
   },
   "legacy": {
