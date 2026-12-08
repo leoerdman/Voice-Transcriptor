@@ -60,10 +60,7 @@ const {
 // print and every parser reads.
 const {
   AX_TRACE_PREFIX,
-  VBS_PASTE_OK,
-  VBS_PASTE_SENT,
   PWSH_PASTE_OK,
-  PASTE_ERR_ACTIVATE,
 } = require("./paste-protocol");
 // SSOT for "is it worth verifying a paste into THIS app" — the per-target
 // memory that stops paying for accessibility reads an app can never
@@ -161,6 +158,7 @@ const { createPermissionChangeLog, denyAllSessionPermissions } = require("./sess
 // on every recording's getUserMedia.
 const permissionCheckChanged = createPermissionChangeLog();
 const { pruneLogArchives } = require("./log-retention");
+const { winFrontHelperArgs } = require("./win-front-helper");
 // Recording ids are unique only per renderer page: key them with the
 // page's epoch (DM-32).
 const { recordingKey, createBoundedKeySet } = require("./renderer-epoch");
@@ -260,8 +258,8 @@ const { AUTO_STOP_OFF, parseAutoStopConfig } = require("./auto-stop-config");
 const { readPythonVersion } = require("./python-version");
 
 // SSOT for how a child process's text output is produced and decoded —
-// the PowerShell UTF-8 prelude and the `cscript //U` UTF-16LE receipt.
-const { childStreamEncoding, createLineSplitter, stripBom, withUtf8OutputPrelude } = require("./child-io");
+// the PowerShell UTF-8 prelude and the record splitter.
+const { createLineSplitter, withUtf8OutputPrelude } = require("./child-io");
 
 // SSOT for the backend's API token and who may read it (BM-01): minted
 // here once per launch, given to the backend in its environment and to the
@@ -4396,49 +4394,6 @@ async function getFrontmostAppIdentityFast() {
 let winFrontHelper = null; // { child, buf, pending: [{resolve}] } | null
 let winFrontHelperStarting = null; // Promise<helper|null> while (re)starting
 
-const WIN_FRONT_HELPER_SCRIPT = `
-$OutputEncoding = [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-Add-Type @"
-using System;
-using System.Runtime.InteropServices;
-using System.Text;
-public class TWindow {
-  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
-  [DllImport("user32.dll")] public static extern int GetWindowThreadProcessId(IntPtr hWnd, out int lpdwProcessId);
-  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int count);
-  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr hWnd, StringBuilder text, int count);
-}
-"@
-while ($true) {
-  $line = [Console]::In.ReadLine()
-  if ($line -eq $null) { break }
-  if ($line -ne "FRONT") { continue }
-  try {
-    $hwnd = [TWindow]::GetForegroundWindow()
-    # NOT $pid — that is a READ-ONLY automatic variable holding the
-    # id of this PowerShell process itself (see the identical note
-    # this script replaced, previously inline in getFrontmostAppInfo).
-    $procId = 0
-    [TWindow]::GetWindowThreadProcessId($hwnd, [ref]$procId) | Out-Null
-    $proc = Get-Process -Id $procId -ErrorAction SilentlyContinue
-    $titleSb = New-Object System.Text.StringBuilder 4096
-    [TWindow]::GetWindowText($hwnd, $titleSb, $titleSb.Capacity) | Out-Null
-    $classSb = New-Object System.Text.StringBuilder 512
-    [TWindow]::GetClassName($hwnd, $classSb, $classSb.Capacity) | Out-Null
-    $result = @{
-      name = if ($proc) { $proc.Name } else { "" }
-      pid = if ($proc) { $procId } else { 0 }
-      hwnd = if ($hwnd -ne [IntPtr]::Zero) { ('0x{0:X}' -f ([Int64]$hwnd)) } else { "" }
-      windowTitle = $titleSb.ToString()
-      className = $classSb.ToString()
-    }
-    Write-Output ("RESULT:" + ($result | ConvertTo-Json -Compress))
-  } catch {
-    Write-Output "RESULT:{}"
-  }
-}
-`;
-
 /** Kill the persistent helper (if any) and fail out any in-flight requests. Restarted lazily on next use. */
 function stopWinFrontHelper() {
   const helper = winFrontHelper;
@@ -4457,11 +4412,10 @@ function ensureWinFrontHelper() {
   winFrontHelperStarting = new Promise((resolve) => {
     let child;
     try {
-      // "-Command -" makes PowerShell read the script body from stdin
-      // instead of taking it as a one-shot -Command argument, which is
-      // what keeps the process (and its already-compiled TWindow class)
-      // alive across requests instead of exiting after one answer.
-      child = spawn("powershell", ["-NoProfile", "-NonInteractive", "-Command", "-"], {
+      // The program rides in -EncodedCommand (win-front-helper.js), so
+      // stdin carries only "FRONT" requests and the process stays alive
+      // across them with its compiled TWindow class.
+      child = spawn("powershell", winFrontHelperArgs(), {
         stdio: ["pipe", "pipe", "pipe"],
         env: process.env,
       });
@@ -4475,7 +4429,8 @@ function ensureWinFrontHelper() {
     trackedChildren.add(child);
     const helper = { child, buf: "", pending: [] };
     try { child.stdout.setEncoding("utf8"); } catch { }
-    try { child.stderr.setEncoding("utf8"); } catch { }
+    // Drain stderr so a full pipe can never stall the helper.
+    try { child.stderr.resume(); } catch { }
     child.stdout.on("data", (d) => {
       helper.buf += String(d || "");
       let idx;
@@ -4497,9 +4452,6 @@ function ensureWinFrontHelper() {
     };
     child.once("error", onDead);
     child.once("close", onDead);
-    try {
-      child.stdin.write(WIN_FRONT_HELPER_SCRIPT + "\n");
-    } catch { }
     winFrontHelper = helper;
     winFrontHelperStarting = null;
     resolve(helper);
@@ -5982,19 +5934,19 @@ async function pasteFromClipboard(text, target, options, trace, clipboardLease) 
   // Clipboard is already populated synchronously via Electron before we get here.
   
   if (process.platform === "win32") {
-    // Windows paste strategy:
+    // Windows paste strategy: ONE method, the PowerShell script built by
+    // ./windows-paste-fallback. It activates the captured window (and
+    // refuses to type if the OS did not raise it), waits for the hotkey
+    // chord's own modifiers to come up (GetAsyncKeyState), and injects
+    // Ctrl+V with SendInput by virtual-key code.
     //
-    // Method 1 (fast): Write a temporary .vbs script that calls
-    // WScript.Shell.SendKeys "^v" (Ctrl+V). This is instantaneous
-    // compared to the old PowerShell path which compiled C# inline
-    // on every attempt (~2-3 seconds per try, often timing out).
-    //
-    // Method 2 (fallback): PowerShell with SendKeys as a last resort
-    // if VBS is blocked by group policy.
-    //
-    // Both methods require the clipboard to be populated BEFORE the
-    // keypress fires, which we do via Electron's clipboard.writeText
-    // synchronously.
+    // It is not SendKeys and it is not a VBS: both turn the character
+    // "v" into a key with VkKeyScan on the calling thread's layout, which
+    // has no answer on a Russian (or any non-Latin) layout and falls back
+    // to the character code 0x76 = F7 - the target got Ctrl+F7 and the
+    // script still reported success, so no Windows paste was ever
+    // verified in the log. The clipboard must hold the text BEFORE the
+    // keystroke, which Electron's synchronous clipboard.writeText does.
     for (let attempt = 0; attempt < pasteBudget.maxAttempts; attempt++) {
       try { clipboard.writeText(String(text)); } catch { }
       await sleep(pasteAttemptDelayMs(process.platform, attempt));
@@ -6003,151 +5955,38 @@ async function pasteFromClipboard(text, target, options, trace, clipboardLease) 
         await sleep(pasteBudget.activationSettleMs);
       }
 
-      logPasteTrace("direct_attempt", { attempt: attempt + 1, method: "win_paste" });
-      traceStep(trace, "method_begin", { method: "win_paste", attempt: attempt + 1 });
+      logPasteTrace("direct_attempt", { attempt: attempt + 1, method: "win_sendinput" });
+      traceStep(trace, "method_begin", { method: "win_sendinput", attempt: attempt + 1 });
 
-      // Fast path: VBS SendKeys — no compilation, no .NET assembly
-      // loading, executes in <100 ms on all Windows versions.
-      // Use a per-invocation UUID rather than Date.now() — two paste
-      // operations in the same millisecond (chained autosend, dual
-      // hotkey press) collided on the same temp filename, and the
-      // first's `unlinkSync` could delete the second's script
-      // mid-execution. crypto.randomUUID is in Node 14.17+, well below
-      // both the pinned Electron's Node and the >=22.12 engines floor.
-      const vbsPath = path.join(
-        app.getPath("temp"),
-        `transcriptor_paste_${require("crypto").randomUUID()}.vbs`,
-      );
-      try {
-        const vbsLines = [
-          'Set WshShell = CreateObject("WScript.Shell")',
-        ];
-        // Activate the target UNCONDITIONALLY (BUGS_AUDIT §6.2) — this
-        // used to be gated on ``!effectiveTarget.hwnd``, but Windows
-        // front-window capture (getFrontmostAppInfo) always returns an
-        // hwnd, so that condition was always false and this AppActivate
-        // never ran. It matters because it is the one activation call in
-        // the whole ladder that is actually reliable: WSH's AppActivate
-        // does its own AttachThreadInput dance internally and is exempt
-        // from the same-thread-input restriction that makes a plain
-        // SetForegroundWindow from an unrelated PowerShell child fail
-        // (see activateWindowsWindowByHwnd below). Its result is checked
-        // — a target that failed to activate must not have SendKeys
-        // fired at it, since that would type into whatever else happens
-        // to be foreground (often Transcriptor itself).
-        if (effectiveTarget.pid > 0) {
-          vbsLines.push(`If Not WshShell.AppActivate(${Math.trunc(effectiveTarget.pid)}) Then`);
-          vbsLines.push(`  WScript.Echo "${PASTE_ERR_ACTIVATE}"`);
-          vbsLines.push('  WScript.Quit 2');
-          vbsLines.push('End If');
-          vbsLines.push('WScript.Sleep 80');
-        } else if (effectiveTarget.appName) {
-          // VBS string literals are terminated by CR/LF — a target name
-          // that contains a newline would break out of the quoted string
-          // and inject arbitrary VBS into the script. Doubling the ``"``
-          // is the standard VBS escape; stripping CR/LF + NUL + all other
-          // control characters prevents any line-break-based escape.
-          // effectiveTarget.appName comes from the Windows process table, so
-          // the attack surface is small (a process would have to register
-          // with a pathological name), but the one-line fix is free.
-          const sanitizedName = effectiveTarget.appName
-            .replace(/[\x00-\x1f\x7f]/g, "")
-            .replace(/"/g, '""');
-          vbsLines.push(`If Not WshShell.AppActivate("${sanitizedName}") Then`);
-          vbsLines.push(`  WScript.Echo "${PASTE_ERR_ACTIVATE}"`);
-          vbsLines.push('  WScript.Quit 2');
-          vbsLines.push('End If');
-          vbsLines.push('WScript.Sleep 80');
-        }
-        vbsLines.push('WScript.Sleep 30');
-        vbsLines.push('WshShell.SendKeys "^v"');
-        // The receipt, printed the instant the keystroke is out and
-        // BEFORE anything else the script does. cscript's launch can
-        // spend 1-3 s in Defender's real-time scan, so the per-attempt
-        // wall-clock bound can kill this process between SendKeys and
-        // the final Echo — indistinguishable, without a receipt, from a
-        // kill before the keystroke, which made the ladder retry and
-        // paste the transcript a second time. Same protocol the macOS
-        // script uses, from the same constant.
-        vbsLines.push(`WScript.Echo "${VBS_PASTE_SENT}"`);
-        vbsLines.push(`WScript.Echo "${VBS_PASTE_OK}"`);
-
-        // Write as UTF-16 LE with BOM. Windows cscript/wscript decode
-        // .vbs files using the system's ANSI code page (CP-1251 / CP-932
-        // / Windows-1252) unless the file starts with a UTF-16 LE BOM.
-        // A Russian user targeting a window titled "Телеграм" would
-        // otherwise see UTF-8 bytes interpreted as CP-1251 gibberish,
-        // AppActivate fails silently, and SendKeys hits whichever
-        // process is foreground — usually Transcriptor itself.
-        const vbsSource = vbsLines.join("\r\n");
-        const vbsBuf = Buffer.concat([
-          Buffer.from([0xFF, 0xFE]),           // UTF-16 LE BOM
-          Buffer.from(vbsSource, "utf16le"),
-        ]);
-        fs.writeFileSync(vbsPath, vbsBuf);
-        // 3500 ms (BUGS_AUDIT §6.4/§6.5, was 5000, before that 2500):
-        // the comment this budget has always cited is that on Windows
-        // 11 with Defender real-time scanning, cscript launch can spend
-        // 1–3 s in AV scan before the script body executes. 3500 ms is
-        // the smallest budget that still covers that documented 1-3 s
-        // worst case with headroom for the script's own body (two
-        // AppActivate calls + two short Sleeps, well under 500 ms). The
-        // previous 5000 ms budget let every failing attempt burn a full
-        // 5 s before the PowerShell fallback (below) even started,
-        // which is what let the retry ladder reach ~30 s end to end.
-        const check = await runCommand("cscript", ["//Nologo", "//B", "//U", vbsPath], {
-          timeoutMs: pasteMethodTimeoutMs(process.platform, 0),
-        });
-
-        // Clean up temp file
-        try { fs.unlinkSync(vbsPath); } catch { }
-
-        const vbsOutcome = evaluatePasteOutcome({ method: "vbs_paste", ok: check.ok, stdout: check.stdout, stderr: check.stderr });
-        if (vbsOutcome.success) {
-          traceEnd(trace, "success", { method: "vbs_paste", attempt: attempt + 1, reason: vbsOutcome.reason, verified: vbsOutcome.verified });
-          scheduleSmartClipboardRestore(clipboardLease, text, "paste:clipboardRestore:vbs", vbsOutcome.verified);
-          return { ok: true, reason: vbsOutcome.reason || VBS_PASTE_OK, method: "vbs_paste", verified: vbsOutcome.verified };
-        }
-        lastReason = (check.stderr || vbsOutcome.reason || "vbs-failed").trim();
-      } catch (e) {
-        try { fs.unlinkSync(vbsPath); } catch { }
-        lastReason = `vbs-error: ${e?.message || e}`;
+      const safeHwnd = normalizeWindowsHwnd(effectiveTarget.hwnd || "");
+      const pwshScript = buildPwshPasteFallbackScript({
+        hwndHex: safeHwnd ? safeHwnd.slice(2) : "",
+        pid: Number.parseInt(String(effectiveTarget.pid || 0), 10) || 0,
+      });
+      if (!pwshScript) {
+        lastReason = "win-paste-no-window-to-activate";
+        continue;
       }
-
-      // Fallback: PowerShell SetForegroundWindow + SendKeys (it compiles
-      // a small C# P/Invoke class with Add-Type, so it is not free). The
-      // script activates the captured window FIRST and refuses to send
-      // the keystroke if the OS did not bring it forward (DM-04) —
-      // otherwise SendKeys fires at whatever has focus (often Transcriptor
-      // itself) and the text lands in the wrong window. The rule and the
-      // script live in ./windows-paste-fallback.
-      //
-      // Runs right after EVERY VBS failure now (BUGS_AUDIT §6.4), not
-      // only when attempt === 2. Gating it to the last attempt meant a
-      // VBS failure on attempt 0 paid for two more full VBS timeouts
-      // before this — the actually-different fallback method — ever
-      // ran, which is most of how the retry ladder reached ~30 s.
-      {
-        const safeHwnd = normalizeWindowsHwnd(effectiveTarget.hwnd || "");
-        const pwshScript = buildPwshPasteFallbackScript({
-          hwndHex: safeHwnd ? safeHwnd.slice(2) : "",
-          pid: Number.parseInt(String(effectiveTarget.pid || 0), 10) || 0,
-        });
-        if (!pwshScript) {
-          lastReason = "pwsh-fallback-no-window-to-activate";
-        } else {
-          const fallback = await runCommand("powershell", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", pwshScript], {
-            timeoutMs: pasteMethodTimeoutMs(process.platform, 1),
-          });
-          const pwshOutcome = evaluatePasteOutcome({ method: "pwsh_paste_fallback", ok: fallback.ok, stdout: fallback.stdout });
-          if (pwshOutcome.success) {
-            traceEnd(trace, "success", { method: "pwsh_paste_fallback", attempt: attempt + 1, verified: pwshOutcome.verified });
-            scheduleSmartClipboardRestore(clipboardLease, text, "paste:clipboardRestore:pwsh_fallback", pwshOutcome.verified);
-            return { ok: true, reason: pwshOutcome.reason || PWSH_PASTE_OK, method: "pwsh_paste_fallback", verified: pwshOutcome.verified };
-          }
-          lastReason = (fallback.stderr || pwshOutcome.reason || "pwsh-fallback-failed").trim();
-        }
+      const run = await runCommand("powershell", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", pwshScript], {
+        timeoutMs: pasteMethodTimeoutMs(process.platform, 0),
+      });
+      // The script's own words (its MODS line, ERR:<reason>) and
+      // PowerShell's stderr go into the trace: without them a failed
+      // attempt left only "it did not work".
+      traceStep(trace, "method_end", {
+        method: "win_sendinput",
+        attempt: attempt + 1,
+        ok: !!run.ok,
+        stdout: compactLogText(run.stdout, 160),
+        stderr: compactLogText(run.stderr, 160),
+      });
+      const outcome = evaluatePasteOutcome({ method: "win_sendinput", ok: run.ok, stdout: run.stdout, stderr: run.stderr });
+      if (outcome.success) {
+        traceEnd(trace, "success", { method: "win_sendinput", attempt: attempt + 1, verified: outcome.verified });
+        scheduleSmartClipboardRestore(clipboardLease, text, "paste:clipboardRestore:win_sendinput", outcome.verified);
+        return { ok: true, reason: outcome.reason || PWSH_PASTE_OK, method: "win_sendinput", verified: outcome.verified };
       }
+      lastReason = (run.stderr || outcome.reason || "win-sendinput-failed").trim();
     }
   } else if (process.platform === "linux") {
     // ─ Linux paste cascade ─────────────────────────────────────────
@@ -7175,14 +7014,10 @@ function runCommand(cmd, args, options = {}) {
   // delivered: every progress marker ends in a newline.
   const onStreamLine = typeof options.onStreamLine === "function" ? options.onStreamLine : null;
   // How this child's text output is produced and how it must be read are
-  // ONE decision, derived from the command line in ./child-io: PowerShell
-  // is made to emit UTF-8 (its default is the system OEM code page, which
-  // turns Cyrillic/CJK window titles into mojibake), and a `cscript //U`
-  // invocation declares UTF-16LE output, which is read back as UTF-16LE.
-  // Reading //U output as UTF-8 is what made every successful Windows
-  // paste look like a failure and pasted the transcript twice.
+  // ONE decision, in ./child-io: PowerShell is made to emit UTF-8 (its
+  // default is the system OEM code page, which turns Cyrillic/CJK window
+  // titles into mojibake) and every stream is read as UTF-8.
   const effectiveArgs = withUtf8OutputPrelude(cmd, args);
-  const streamEncoding = childStreamEncoding(cmd, effectiveArgs);
   return new Promise((resolve) => {
     let stdout = "";
     let stderr = "";
@@ -7249,11 +7084,9 @@ function runCommand(cmd, args, options = {}) {
     const untrackChild = () => trackedChildren.delete(child);
     child.once("close", untrackChild);
     child.once("error", untrackChild);
-    // Decode by the encoding the command line declares (see ./child-io).
-    // Explicit so a platform quirk cannot silently switch it, and so a
-    // //U cscript call is read as the UTF-16LE it actually writes.
-    try { child.stdout.setEncoding(streamEncoding); } catch { }
-    try { child.stderr.setEncoding(streamEncoding); } catch { }
+    // Explicit so a platform quirk cannot silently switch the decoding.
+    try { child.stdout.setEncoding("utf8"); } catch { }
+    try { child.stderr.setEncoding("utf8"); } catch { }
 
     const timer = setTimeout(() => {
       try {
@@ -7262,25 +7095,14 @@ function runCommand(cmd, args, options = {}) {
       settleOnce({ ok: false, code: -1, timedOut: true, stdout: finalStdout(), stderr: `${finalStderr()}\nTimed out` });
     }, timeoutMs);
 
-    // A UTF-16LE stream (cscript //U) opens with a BOM, which survives
-    // decoding as U+FEFF and would otherwise sit in front of the first
-    // protocol marker. It can only appear in the first chunk.
-    const firstChunkSeen = { stdout: false, stderr: false };
-    const decodeChunk = (streamName, d) => {
-      const raw = d.toString();
-      if (firstChunkSeen[streamName]) return raw;
-      firstChunkSeen[streamName] = true;
-      return stripBom(raw);
-    };
-
     child.stdout.on("data", (d) => {
-      const chunk = decodeChunk("stdout", d);
+      const chunk = d.toString();
       stdout = appendBoundedOutput(stdout, chunk, "stdout");
       emitLines("stdout", chunk);
     });
 
     child.stderr.on("data", (d) => {
-      const chunk = decodeChunk("stderr", d);
+      const chunk = d.toString();
       stderr = appendBoundedOutput(stderr, chunk, "stderr");
       emitLines("stderr", chunk);
     });

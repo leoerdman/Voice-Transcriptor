@@ -727,8 +727,7 @@ function parseBundleIdentity(text) {
 //   attemptDelaysMs    — settle sleep before attempt N (index = attempt).
 //   methodTimeoutsMs   — the bounded child processes ONE attempt may
 //                        spawn, in order. macOS runs one osascript;
-//                        Windows runs cscript then the PowerShell
-//                        fallback; Linux walks its CLI cascade.
+//                        Windows runs the one PowerShell script; Linux walks its CLI cascade.
 //   verificationAllowanceMs — added to a macOS attempt when the script
 //                        carries the AX verification reads. Worst case:
 //                        the "before" read (focused element + AXValue +
@@ -845,15 +844,13 @@ const PASTE_BUDGET = Object.freeze({
     // (three PowerShell spawns per attempt, each with an Add-Type
     // compile), three attempts put the honest worst case at ~65 s — far
     // past the deadline the user is actually waiting in, and past what
-    // the ladder was ever believed to cost. Two attempts still means up
-    // to four injections, because every attempt runs the VBS paste and
-    // then the PowerShell fallback.
+    // the ladder was ever believed to cost.
     maxAttempts: 2,
     attemptDelaysMs: Object.freeze([30, 60]),
-    // cscript (Defender can spend 1-3 s scanning it) then the
-    // PowerShell SendKeys fallback, which now runs after every VBS
-    // failure rather than only on the last attempt.
-    methodTimeoutsMs: Object.freeze([3500, 3000]),
+    // The one PowerShell paste script: an Add-Type compile (~0.8 s, more
+    // under Defender's scan), the 120 ms settle and the modifier wait
+    // (up to 500 ms, see windows-paste-fallback MODIFIER_WAIT_MS).
+    methodTimeoutsMs: Object.freeze([4000]),
     verificationAllowanceMs: 0,
     activationSettleMs: 70,
     preflightSettleMs: 0,

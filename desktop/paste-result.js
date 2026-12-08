@@ -17,8 +17,7 @@
 //
 // Every script this module understands prints its own outcome on
 // stdout as the LAST line of output:
-//   - Windows VBS (SendKeys "^v"):        "SENT:vbs-paste" then "OK:vbs-paste" / "ERR:activate" / (silent + non-zero exit)
-//   - Windows PowerShell SendKeys fallback: "OK:pwsh-paste" (SendKeys itself has no failure signal)
+//   - Windows PowerShell SendInput paste:  "MODS:..." "SENT:pwsh-paste" then "OK:pwsh-paste" / "ERR:activate" / "ERR:sendinput:..."
 //   - Linux (wtype/xdotool/ydotool):       nothing — exit code is the only signal these CLIs give
 //   - macOS AppleScript (robust_paste / menu-paste-primary / menu-paste):
 //       "OK:<method>[+activated][:verified|:unverified]" / "ERR:<reason>"
@@ -36,7 +35,6 @@ const {
   PASTE_OK_PREFIX,
   PASTE_ERR_PREFIX,
   PASTE_SENT_RECEIPT_RE,
-  VBS_PASTE_OK,
 } = require("./paste-protocol");
 
 function outcomeOf(stdout) {
@@ -79,44 +77,28 @@ function pasteSentReceipt({ stdout, stderr } = {}) {
 }
 
 /**
- * Windows VBS SendKeys paste (method: "vbs_paste"). The verdict is the
- * last line, the same rule as every other script here: the marker
- * appearing somewhere inside other output is not the script saying OK.
- */
-function isVbsPasteSuccess({ ok, stdout }) {
-  return !!ok && lastLineOf(stdout) === VBS_PASTE_OK;
-}
-
-/**
- * Full Windows VBS verdict, receipt included.
+ * Windows PowerShell SendInput paste (method: "win_sendinput").
  *
- * The receipt matters most on this platform: cscript's launch can spend
- * 1-3 s in Defender's real-time scan, so the per-attempt bound can kill
- * the process in the window between `SendKeys "^v"` and the final Echo.
- * Without reading the receipt that kill is indistinguishable from a kill
- * before the keystroke — the ladder retries and the target gets the
- * transcript twice, which is the very thing the receipt exists to stop.
- * `sent` was previously hardcoded to false here and stderr was not even
- * passed in.
+ * The verdict is the last line (``OK:pwsh-paste``), the same rule as every
+ * other script here. The script prints ``SENT:pwsh-paste`` the instant the
+ * keystroke is out, so a wall-clock kill after that point is a paste that
+ * landed, unverified - not a failure to retry, which would paste twice.
+ * An ``ERR:`` last line (``ERR:activate``, ``ERR:sendinput:...``) is the
+ * script's own refusal and outranks any receipt.
  */
-function parseVbsPasteOutcome({ ok, stdout, stderr }) {
+function parseWinSendInputOutcome({ ok, stdout, stderr }) {
+  const last = lastLineOf(stdout);
+  if (last.startsWith(PASTE_ERR_PREFIX)) {
+    return { success: false, verified: false, sent: false, reason: last };
+  }
   const receipt = pasteSentReceipt({ stdout, stderr });
-  if (isVbsPasteSuccess({ ok, stdout })) {
-    return { success: true, verified: false, sent: !!receipt, reason: lastLineOf(stdout) };
+  if (!!ok && last.startsWith(PASTE_OK_PREFIX)) {
+    return { success: true, verified: false, sent: !!receipt, reason: last };
   }
   if (receipt) {
-    // Cut short AFTER the paste was dispatched: the text is in the
-    // target, nothing verified it. A success that is not verified stops
-    // the retry and leaves the transcript on the clipboard, because the
-    // restore gate only opens for verified pastes.
     return { success: true, verified: false, sent: true, reason: receipt };
   }
   return { success: false, verified: false, sent: false, reason: outcomeOf(stdout) };
-}
-
-/** Windows PowerShell SendKeys fallback (method: "pwsh_paste_fallback"). */
-function isPwshPasteFallbackSuccess({ ok, stdout }) {
-  return !!ok && lastLineOf(stdout).startsWith(PASTE_OK_PREFIX);
 }
 
 /**
@@ -207,10 +189,8 @@ function parseMacPasteOutcome({ ok, stdout, stderr }) {
  */
 function evaluatePasteOutcome({ method, ok, stdout, stderr }) {
   switch (method) {
-    case "vbs_paste":
-      return parseVbsPasteOutcome({ ok, stdout, stderr });
-    case "pwsh_paste_fallback":
-      return { success: isPwshPasteFallbackSuccess({ ok, stdout }), verified: false, sent: false, reason: outcomeOf(stdout) };
+    case "win_sendinput":
+      return parseWinSendInputOutcome({ ok, stdout, stderr });
     case "wtype":
     case "xdotool":
     case "ydotool":
@@ -229,9 +209,7 @@ module.exports = {
   macVerificationOf,
   lastLineOf,
   pasteSentReceipt,
-  isVbsPasteSuccess,
-  parseVbsPasteOutcome,
-  isPwshPasteFallbackSuccess,
+  parseWinSendInputOutcome,
   isLinuxPasteSuccess,
   parseMacPasteOutcome,
   evaluatePasteOutcome,

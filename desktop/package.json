@@ -74,6 +74,7 @@
       "session-permissions.js",
       "own-process.js",
       "log-retention.js",
+      "win-front-helper.js",
       "backend-auth.js",
       "private-log.js",
       "renderer-epoch.js",

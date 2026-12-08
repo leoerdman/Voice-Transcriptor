@@ -191,6 +191,7 @@ desktop/
 ├── backend-serving.js              # whether the backend serves right now (starting/serving/down/failed), and loading a backend-served page once it does (pure, node --test)
 ├── window-liveness.js              # the one owner of "a window's page is alive": every window's render-process-gone → restore or recreate; child-process-gone logged (pure, node --test; Electron probe in window-liveness.electron.test.js)
 ├── log-retention.js                # which main.log archives the boot sweep deletes: newest 10, at most 50 MB (user decision; pure, node --test)
+├── win-front-helper.js             # the Windows front-window helper's PowerShell program + spawn args (-EncodedCommand, stdin carries requests only)
 ├── backend-auth.js                 # the backend API token: minted per launch, passed in the backend's env, handed only to the main window over IPC (pure, node --test)
 ├── private-log.js                  # main.log appends: the file is created 0600, an older world-readable one tightened once (pure, node --test)
 ├── single-flight.js                # at most one run of an operation at a time; check and claim in one step (engine install, the recording-state probe) (pure, node --test)

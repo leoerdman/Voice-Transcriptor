@@ -14,19 +14,17 @@
 // it" and pastes the transcript into the target a second time. That is
 // the exact defect the receipt was introduced to prevent.
 //
-// Producers: paste-script.js (macOS AppleScript), the Windows VBS built
-// in main.js. Consumers: paste-result.js, paste-verification-policy.js,
+// Producers: paste-script.js (macOS AppleScript), ./windows-paste-fallback (the
+// Windows PowerShell paste). Consumers: paste-result.js, paste-verification-policy.js,
 // main.js.
 
-/** Successful outcome, e.g. `OK:robust-paste:verified`, `OK:vbs-paste`. */
+/** Successful outcome, e.g. `OK:robust-paste:verified`, `OK:pwsh-paste`. */
 const PASTE_OK_PREFIX = "OK:";
 
 /**
- * The Windows paste scripts' own method names, as printed after
- * `PASTE_OK_PREFIX` / `PASTE_SENT_PREFIX`: the VBS SendKeys paste and the
- * PowerShell SendKeys fallback (both built in main.js).
+ * The Windows paste script's own method name, as printed after
+ * `PASTE_OK_PREFIX` / `PASTE_SENT_PREFIX` (./windows-paste-fallback).
  */
-const VBS_PASTE_METHOD = "vbs-paste";
 const PWSH_PASTE_METHOD = "pwsh-paste";
 
 /** Considered failure verdict from the script itself, e.g. `ERR:activate`. */
@@ -59,15 +57,14 @@ const AX_TRACE_PREFIX = "AXT:";
 const AX_TRACE_LINE_RE = new RegExp(`^${AX_TRACE_PREFIX}([A-Za-z0-9_-]+):(begin|end)$`);
 
 /**
- * The Windows scripts' complete marker lines, built once from the parts
+ * The Windows script's complete marker lines, built once from the parts
  * above so the script that prints one and the parser that reads it cannot
- * drift (DX-26): main.js's VBS and ./windows-paste-fallback print them,
- * ./paste-result reads them.
+ * drift (DX-26): ./windows-paste-fallback prints them, ./paste-result
+ * reads them.
  */
-const VBS_PASTE_OK = `${PASTE_OK_PREFIX}${VBS_PASTE_METHOD}`;
-const VBS_PASTE_SENT = `${PASTE_SENT_PREFIX}${VBS_PASTE_METHOD}`;
+const PWSH_PASTE_SENT = `${PASTE_SENT_PREFIX}${PWSH_PASTE_METHOD}`;
 const PWSH_PASTE_OK = `${PASTE_OK_PREFIX}${PWSH_PASTE_METHOD}`;
-/** Both Windows scripts refuse to send keys into a window the OS did not raise. */
+/** The Windows script refuses to send keys into a window the OS did not raise. */
 const PASTE_ERR_ACTIVATE = `${PASTE_ERR_PREFIX}activate`;
 
 /** Matches a receipt anywhere in a stream, at the start of a line. */
@@ -75,9 +72,8 @@ const PASTE_SENT_RECEIPT_RE = new RegExp(`(^|[\\r\\n])(${PASTE_SENT_PREFIX}[A-Za
 
 module.exports = {
   PASTE_OK_PREFIX,
-  VBS_PASTE_OK,
-  VBS_PASTE_SENT,
   PWSH_PASTE_OK,
+  PWSH_PASTE_SENT,
   PASTE_ERR_ACTIVATE,
   PASTE_ERR_PREFIX,
   PASTE_SENT_PREFIX,
