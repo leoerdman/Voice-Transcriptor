@@ -601,8 +601,8 @@ test("verification only widens the attempt that carries the reads", () => {
   // Windows/Linux never verify, so asking for it changes nothing.
   assert.equal(pasteMethodTimeoutMs("win32", 0, true), pasteMethodTimeoutMs("win32", 0, false));
   // Method index is clamped, never undefined.
-  assert.equal(pasteMethodTimeoutMs("win32", 1), 3000);
-  assert.equal(pasteMethodTimeoutMs("win32", 99), 3000);
+  assert.equal(pasteMethodTimeoutMs("win32", 1), 4000);
+  assert.equal(pasteMethodTimeoutMs("win32", 99), 4000);
   // Only the FIRST method of an attempt carries the reads.
   assert.equal(pasteMethodTimeoutMs("linux", 2, true), pasteMethodTimeoutMs("linux", 2, false));
 });

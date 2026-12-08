@@ -159,7 +159,7 @@ function savedDecodeAttemptLabel(a: SavedDecodeAttempt): string {
 
 export type SavedDecodeFailureView =
   | { kind: "decoded" }
-  | { kind: "empty"; tried: string[] }
+  | { kind: "empty"; tried: string[]; firstError?: unknown }
   | {
     kind: "error";
     error: unknown;
@@ -189,8 +189,14 @@ export function savedDecodeFailureView(result: SavedDecodeResult): SavedDecodeFa
   }
   const last = result.attempts[result.attempts.length - 1];
   const endedInFailure = !!last && last.error !== undefined && (last.route === "local" || last.route === "fetch-audio");
-  if (!endedInFailure) return { kind: "empty", tried };
   const deepgramErrors = result.attempts.filter((a) => a.provider === "deepgram" && a.error !== undefined);
+  if (!endedInFailure) {
+    return {
+      kind: "empty",
+      tried,
+      firstError: deepgramErrors.length ? deepgramErrors[deepgramErrors.length - 1].error : undefined,
+    };
+  }
   return {
     kind: "error",
     error: last.error,

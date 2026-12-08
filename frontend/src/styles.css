@@ -493,6 +493,23 @@ body.platform-darwin .sidebar {
   .record-toggle-btn.is-recording .record-toggle-dot { animation: none; }
 }
 
+/* Solo: Record's geometry, one state of its own. Off is the neutral surface
+   the shared `.record-toggle-btn` already paints; on is the accent edge,
+   because "keep only this voice" is a setting the next take obeys rather
+   than an alarm. The dot repeats it where the label has no room. */
+.solo-toggle-btn .record-toggle-dot {
+  background: var(--text-3);
+}
+
+.solo-toggle-btn.is-on {
+  border-color: var(--accent-soft-border);
+  color: var(--text);
+}
+
+.solo-toggle-btn.is-on .record-toggle-dot {
+  background: var(--role-transcribe-border);
+}
+
 .status-chip {
   display: inline-flex;
   align-items: center;
@@ -708,6 +725,19 @@ body.platform-darwin .sidebar {
 .top-item-record {
   width: auto;
   margin-left: auto;
+}
+
+.record-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* Solo travels with Rec: `margin-left: auto` on Rec is what puts the pair at
+   the end of the row, so Solo takes a natural width and sits immediately
+   before it. */
+.top-item-solo {
+  width: auto;
 }
 
 .top-item .lbl {
@@ -934,6 +964,18 @@ textarea:focus-visible,
 .pane-header-2row {
   display: flex;
   flex-direction: column;
+}
+
+/* One quiet row under the pane title: what Solo did to the take just stopped
+   (words of other voices removed, or that it could not tell). Drawn only
+   when there is something to say, and readable while the live preview itself
+   is off, which is why it lives above the <pre> rather than inside it. */
+.pane-note {
+  padding: 0 14px 6px;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-3);
+  flex-shrink: 0;
 }
 
 .pane-head-row {
@@ -1394,6 +1436,17 @@ textarea:focus-visible,
   font-size: 12.5px;
   white-space: pre-wrap;
   word-break: break-word;
+}
+
+/* The Original view (src/recording-original.ts): what Solo dropped is dimmed, what the owner marked is lit. */
+.out .word-dropped {
+  opacity: 0.45;
+  text-decoration: line-through;
+}
+
+.out .word-marked {
+  background: rgba(120, 190, 255, 0.22);
+  border-radius: 3px;
 }
 
 .out:empty::before {
@@ -4203,3 +4256,23 @@ canvas {
 .recording-screens.has-expanded {
   flex-wrap: wrap;
 }
+
+/* The passage a voice is learned from: readable at a glance, quoted because it
+   is something to say out loud, not a description of the feature. */
+.settings-script {
+  margin: 8px 0 10px;
+  padding: 10px 12px;
+  border-left: 3px solid var(--toggle-track-on);
+  border-radius: 6px;
+  background: var(--surface-2);
+  color: var(--text-1);
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+/* The live meter: what the microphone hears. Only tokens the theme declares. */
+.live-meter { margin: 6px 0 8px; display: grid; gap: 6px; }
+.live-meter-spectrum { display: flex; align-items: flex-end; gap: 1px; height: 64px; padding: 2px 4px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface-1); overflow: hidden; }
+.live-meter-bar { flex: 1 1 0; min-width: 1px; height: 1%; border-radius: 1px 1px 0 0; background: var(--text-3); opacity: 0.75; transition: height 60ms linear; }
+.live-meter-spectrum.is-quiet .live-meter-bar { opacity: 0.22; }
+

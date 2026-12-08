@@ -121,3 +121,6 @@ release-*/
 
 # Native helpers compiled by desktop/scripts/build-native.sh
 desktop/native/build/
+# Model weights beside the app (the old Solo PS4 exports): never a `git add -A`
+# away from a blob. Solo's current weights live in the data dir instead.
+/models/

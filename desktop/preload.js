@@ -226,6 +226,7 @@ contextBridge.exposeInMainWorld("transcriptor", {
         paste: m.paste,
         screen: m.screen,
         screenShot: m.screenShot,
+        feedback: m.feedback,
       });
       return true;
     } catch {

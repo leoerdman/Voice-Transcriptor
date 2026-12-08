@@ -29,7 +29,7 @@ const assert = require("node:assert/strict");
 
 const manifest = require("./shortcut-defaults.json");
 
-test("darwin defaults are unchanged (Alt+Left / Alt+Shift+V) plus the screen-mode pair", () => {
+test("darwin defaults are unchanged (Alt+Left / Alt+Shift+V) plus the screen-mode pair and Solo's feedback key", () => {
   assert.deepEqual(manifest.platformDefaults.darwin, {
     record: "Alt+Left",
     paste: "Alt+Shift+V",
@@ -38,10 +38,12 @@ test("darwin defaults are unchanged (Alt+Left / Alt+Shift+V) plus the screen-mod
     // mode runs, so outside it the key types as usual (user, 2026-11-20).
     screen: "Alt+Right",
     screenShot: "`",
+    // Solo's "this is mine" press: the selected words are the owner's.
+    feedback: "Alt+Up",
   });
 });
 
-test("the darwin defaults are four distinct accelerators", () => {
+test("the darwin defaults are five distinct accelerators", () => {
   const values = Object.values(manifest.platformDefaults.darwin);
   assert.equal(new Set(values).size, values.length);
 });
@@ -71,9 +73,10 @@ test("no win32/linux default is a bare function key, in either slot", () => {
 });
 
 test("default (win32/linux) accelerators are distinct three-modifier chords", () => {
-  const { record, paste } = manifest.platformDefaults.default;
-  assert.notEqual(record, paste);
-  for (const acc of [record, paste]) {
+  const { record, paste, feedback } = manifest.platformDefaults.default;
+  assert.equal(feedback, "Control+Alt+Shift+F");
+  assert.equal(new Set([record, paste, feedback]).size, 3);
+  for (const acc of [record, paste, feedback]) {
     const parts = acc.split("+");
     // Three modifiers plus a key. The old assertion was named "3+ modifier
     // chords" and then checked `parts.length >= 3` — two modifiers and a

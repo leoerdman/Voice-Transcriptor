@@ -25,7 +25,7 @@ import unicodedata
 from collections import defaultdict, deque
 from dataclasses import dataclass
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, AsyncIterator, Awaitable, Callable, Iterable, Optional
 from urllib.parse import quote, unquote, urlencode, urlparse
@@ -81,6 +81,8 @@ from backend.model_catalog import (
 )
 from backend.audio_mime import AUDIO_EXT_TO_MIME, audio_content_type
 from backend.media_tokens import MediaTokens
+from backend import voice_attribution, voice_feedback
+from backend.voice_profiles import VoiceProfileStore
 from backend.audio import (
     AudioError,
     compact_audio_chunks_for_remote,
@@ -169,6 +171,7 @@ from backend.remote_deepgram_live import (
     DeepgramLiveConfig,
     DeepgramLiveError,
     DeepgramLiveSession,
+    join_segment_texts,
     live_config,
     resolve_live_language,
 )
@@ -513,6 +516,8 @@ async def _app_lifespan(_app: "FastAPI") -> AsyncIterator[None]:
     warm_boot = asyncio.get_running_loop().create_task(
         _prewarm_deepgram_at_boot(), name="deepgram-warm-boot"
     )
+    # Feedback queued before the last exit is learned from now (docs/SOLO.md 7).
+    _kick_voice_feedback_drain()
     # A synchronous step on the loop delays every live frame and request
     # at once; this is what makes such a stall visible (backend.loop_stall).
     stall_watch = asyncio.get_running_loop().create_task(
@@ -3364,7 +3369,7 @@ NO_SPEECH_PLACEHOLDER = "[No speech captured]"
 
 
 def _placeholder_source_text(
-    source_text: str, transcript_text: str, provider: str
+    source_text: str, transcript_text: str, provider: str, transcription_error: str = ""
 ) -> str:
     """The ONE rule for what an empty recognition writes to the file.
 
@@ -3379,6 +3384,9 @@ def _placeholder_source_text(
         return source_text
     if str(provider or "").strip().lower() == "none":
         return source_text
+    error = " ".join(str(transcription_error or "").split())[:240]
+    if error:
+        return f"[Transcription failed: {error}]"
     return NO_SPEECH_PLACEHOLDER
 
 
@@ -5536,7 +5544,7 @@ async def _apply_live_recovery(
         else:
             evidence = evidence_from_session(session)
             stream_death_sec = session.stream_death_sec
-        return await run_recovery(
+        payload = await run_recovery(
             payload=payload,
             evidence=evidence,
             stream_death_sec=stream_death_sec,
@@ -5557,7 +5565,7 @@ async def _apply_live_recovery(
         logger.error(
             "live recovery failed; envelope sent unrepaired: %s", e, exc_info=True
         )
-        return payload
+    return await _apply_solo_attribution(payload, recovery, announce)
 
 
 # 1.1.25: a bound on the per-message WS send. A misbehaving / paused
@@ -5841,46 +5849,45 @@ async def _run_local_live_session(
         # and trigger an unnecessary recovery REST round-trip on every
         # local-provider stop.
         final_state = session.finalize_envelope()
-        await _ws_send_json(
-            websocket,
-            live_final_envelope(
-                source=LOCAL_ASSIST_SOURCE,
-                text=final_state["text"],
-                segments=final_state["segments"],
-                duration_sec=final_state["duration_sec"],
-                # How far a decoder reported. For the local assist that
-                # is exactly its covered window: everything it emitted
-                # came out of a Whisper pass, never an interim.
-                covered_end_sec=final_state["covered_sec"],
-                streamed_sec=final_state["total_sec"],
-                # ``uncoveredSpeechSec`` is left at its "nothing to
-                # report" value on purpose: it means "seconds where the
-                # provider's own INTERIMS recognised speech no final
-                # covered", and the local assist has no interims. What
-                # this transport genuinely knows about its gaps is in
-                # ``coverage`` below — the report the renderer's
-                # adoption policy actually reads.
-                # Coverage truth for this session. ``complete`` certifies
-                # that every captured second reached the model, which lets
-                # the frontend adopt this transcript instead of paying for
-                # a full re-transcription of the saved recording. See
-                # ``LiveSession.finalize_envelope`` for the definition.
-                #
-                # B-038: these five numbers used to be FLAT keys on this
-                # envelope and on no other, which is what made ``final``
-                # three shapes instead of one. They are one report about
-                # one transport, so they travel as one object — and the
-                # transports that have no windows send ``null``, not
-                # nothing.
-                coverage=live_coverage(
-                    complete=final_state["complete"],
-                    covered_sec=final_state["covered_sec"],
-                    total_sec=final_state["total_sec"],
-                    dropped_sec=final_state["dropped_sec"],
-                    uncovered_tail_sec=final_state["uncovered_tail_sec"],
-                ),
+        final_payload = live_final_envelope(
+            source=LOCAL_ASSIST_SOURCE,
+            text=final_state["text"],
+            segments=final_state["segments"],
+            duration_sec=final_state["duration_sec"],
+            # How far a decoder reported. For the local assist that
+            # is exactly its covered window: everything it emitted
+            # came out of a Whisper pass, never an interim.
+            covered_end_sec=final_state["covered_sec"],
+            streamed_sec=final_state["total_sec"],
+            # ``uncoveredSpeechSec`` is left at its "nothing to
+            # report" value on purpose: it means "seconds where the
+            # provider's own INTERIMS recognised speech no final
+            # covered", and the local assist has no interims. What
+            # this transport genuinely knows about its gaps is in
+            # ``coverage`` below — the report the renderer's
+            # adoption policy actually reads.
+            # Coverage truth for this session. ``complete`` certifies
+            # that every captured second reached the model, which lets
+            # the frontend adopt this transcript instead of paying for
+            # a full re-transcription of the saved recording. See
+            # ``LiveSession.finalize_envelope`` for the definition.
+            #
+            # B-038: these five numbers used to be FLAT keys on this
+            # envelope and on no other, which is what made ``final``
+            # three shapes instead of one. They are one report about
+            # one transport, so they travel as one object — and the
+            # transports that have no windows send ``null``, not
+            # nothing.
+            coverage=live_coverage(
+                complete=final_state["complete"],
+                covered_sec=final_state["covered_sec"],
+                total_sec=final_state["total_sec"],
+                dropped_sec=final_state["dropped_sec"],
+                uncovered_tail_sec=final_state["uncovered_tail_sec"],
             ),
         )
+        final_payload = await _apply_solo_attribution(final_payload, recovery)
+        await _ws_send_json(websocket, final_payload)
 
 
 # The longest a connect can legitimately take: the open timeout plus one
@@ -8500,6 +8507,191 @@ def disable_cli_access(request: Request, _auth: None = Depends(_require_api_auth
     return _cli_status_payload(request)
 
 
+# ── Solo: the owner's words only, decided after transcription (docs/SOLO.md) ──
+#
+# The owner's one voice is learned only by the feedback press: select your own
+# words, press the hotkey, many times (`/api/voice/feedback`). Each press keeps
+# the take as a training take (`TRAINING_SET`), and the anchors are derived
+# from those. A take is then transcribed whole and `_apply_solo_attribution`
+# drops the other voices.
+
+VOICE_PROFILES = VoiceProfileStore()
+TRAINING_SET = voice_feedback.TrainingSet(DATA_DIR / "voice_feedback")
+_FEEDBACK_DRAIN: list[Optional["asyncio.Task[None]"]] = [None]
+
+
+def _unattributable(segments: list[dict]) -> bool:
+    """A segment with text and no word times cannot be told apart."""
+    return any(seg.get("text") and not seg.get("words") for seg in segments)
+
+
+async def _apply_solo_attribution(
+    payload: dict,
+    recovery: Optional[dict],
+    announce: Optional[Callable[[float], None]] = None,
+) -> dict:
+    """Drop the other voices from a finished ``final`` envelope.
+
+    With Solo off this is the identity. With Solo on, the take's own spool
+    is the audio and every word is kept or dropped by
+    ``voice_attribution.attribute``; ``text`` is rebuilt from the segments
+    that remain. Whatever goes wrong, the transcript is left whole and
+    ``stats.solo.failed`` says so: the owner never loses a word to a crash.
+    """
+    voice = VOICE_PROFILES.voice()
+    segments = [dict(seg) for seg in payload.get("segments") or []]
+    words = [w for seg in segments for w in seg.get("words") or []]
+    if not voice.solo:
+        _stash_take_words(recovery, words)
+        return payload
+    solo = {"removedWords": 0, "overlapWords": 0, "failed": False}
+    anchors, negatives = await asyncio.to_thread(TRAINING_SET.banks)
+    if not anchors:
+        solo["unlearned"] = True
+    out = dict(payload)
+    try:
+        if _unattributable(segments):
+            raise voice_attribution.AttributionError("the segments carry no word times")
+        if words:
+            pcm = await asyncio.to_thread(_recovery_spool_bytes, recovery)
+            if not pcm:
+                raise voice_attribution.AttributionError("the take's audio is not readable")
+            if announce is not None:
+                # The renderer waits as long as it is told; untold, it gives
+                # up at its default ceiling and saves a transcript of everyone.
+                announce(
+                    voice_attribution.BUDGET_FIXED_SEC
+                    + voice_attribution.BUDGET_SEC_PER_AUDIO_SEC * len(pcm) / LIVE_PCM_BYTES_PER_SEC
+                )
+            result = await asyncio.to_thread(
+                voice_attribution.judge,
+                words,
+                pcm,
+                anchors,
+                negatives,
+            )
+            overlap = result.overlap or [False] * len(words)
+            solo["overlapWords"] = sum(overlap)
+            solo["removedWords"] = sum(not k for k in result.keep) - solo["overlapWords"]
+            if result.overlap_failed:
+                solo["overlapFailed"] = True
+            _stash_take_words(
+                recovery,
+                words,
+                ["overlap" if o else "owner" if k else "other" for k, o in zip(result.keep, overlap)],
+            )
+            flags = iter(result.keep)
+            kept_segments = []
+            for seg in segments:
+                kept = [w for w in seg.get("words") or [] if next(flags)]
+                if len(kept) != len(seg.get("words") or []):
+                    seg["words"] = kept
+                    seg["text"] = " ".join(str(w.get("word") or "") for w in kept)
+                if seg.get("text"):
+                    kept_segments.append(seg)
+            out["segments"] = kept_segments
+            out["text"] = join_segment_texts(kept_segments)
+            out["durationSec"] = round(max((float(s.get("end") or 0.0) for s in kept_segments), default=0.0), 3)
+    except Exception as e:  # noqa: BLE001 - the take outranks the filter
+        logger.warning("solo: attribution failed, transcript kept whole: %s", e, exc_info=True)
+        _stash_take_words(recovery, words)
+        return {
+            **payload,
+            "stats": {
+                **(payload.get("stats") or {}),
+                "solo": {"removedWords": 0, "overlapWords": 0, "failed": True},
+            },
+        }
+    out["stats"] = {**(payload.get("stats") or {}), "solo": solo}
+    return out
+
+
+def _stash_take_words(
+    recovery: Optional[dict], words: list[dict], verdicts: Optional[list[str]] = None
+) -> None:
+    """Hold the take's words for the recording's words sidecar (Part 2 of docs/SOLO.md)."""
+    try:
+        voice_feedback.stash_take_words(
+            str((recovery or {}).get("session_id") or ""),
+            voice_feedback.take_words(words, verdicts),
+        )
+    except Exception as e:  # noqa: BLE001 - the take outranks its sidecar
+        logger.warning("solo: the take's words were not kept for a sidecar: %s", e)
+
+
+async def _drain_voice_feedback() -> None:
+    learned = await asyncio.to_thread(voice_feedback.drain, TRAINING_SET)
+    if learned is not None:
+        logger.info("voice feedback: +%.1f s of the owner, +%.1f s of others", learned.owner_sec, learned.other_sec)
+
+
+def _kick_voice_feedback_drain() -> None:
+    """Work the queue off in the background, one drain at a time."""
+    running = _FEEDBACK_DRAIN[0]
+    if running is None or running.done():
+        _FEEDBACK_DRAIN[0] = asyncio.get_running_loop().create_task(
+            _drain_voice_feedback(), name="voice-feedback"
+        )
+
+
+@app.get("/api/voice")
+def get_voice(_auth: None = Depends(_require_api_auth)):
+    return {"solo": VOICE_PROFILES.voice().solo, **TRAINING_SET.status()}
+
+
+@app.post("/api/voice/solo")
+def set_voice_solo(payload: dict = Body(default_factory=dict), _auth: None = Depends(_require_api_auth)):
+    on = payload.get("on")
+    if not isinstance(on, bool):
+        raise HTTPException(status_code=400, detail="on must be true or false")
+    VOICE_PROFILES.set_solo(on)
+    return get_voice()
+
+
+@app.delete("/api/voice")
+def forget_voice(_auth: None = Depends(_require_api_auth)):
+    """Forget what was learned: the whole training set."""
+    TRAINING_SET.clear()
+    return get_voice()
+
+
+@app.delete("/api/voice/training/{training_id}")
+def reset_training_marks(training_id: str, _auth: None = Depends(_require_api_auth)):
+    """Reset a recording's marks: remove its training take, so it can be marked again."""
+    if not TRAINING_SET.remove(training_id):
+        raise HTTPException(status_code=404, detail="training take not found")
+    return get_voice()
+
+
+@app.post("/api/voice/feedback")
+async def mark_selection_as_mine(
+    payload: dict = Body(default_factory=dict),
+    _auth: None = Depends(_require_api_auth),
+):
+    """"This is mine": the selected words are the owner's, in the take they came from.
+
+    The take joins the training set; one the owner already marked gets the new
+    marks added and becomes the newest. It works with Solo off too, so a take
+    can be fixed before Solo is turned back on.
+    """
+    selection = str(payload.get("selection") or "")[:20_000]
+    roots = _recordings_scan_dirs(_resolve_recordings_dir())
+    paths = await asyncio.to_thread(voice_feedback.sidecars, roots)
+    found = await asyncio.to_thread(voice_feedback.find_take, selection, TRAINING_SET, paths)
+    if found is None:
+        return {"queued": False, "reason": "no recording holds those words"}
+    if found.training is not None:
+        await asyncio.to_thread(TRAINING_SET.remark, found.training, found.marks)
+    else:
+        stem = found.sidecar.name[: -len(voice_feedback.WORDS_SUFFIX)]
+        audio = _recording_audio_path(f"{stem}.txt", target_dir=found.sidecar.parent)
+        if audio is None or audio.suffix.lower() != ".wav":
+            return {"queued": False, "reason": "that recording's audio is no longer saved"}
+        await asyncio.to_thread(TRAINING_SET.add, audio, found.words, found.marks)
+    _kick_voice_feedback_drain()
+    return {"queued": True, "words": len(found.marks)}
+
+
 @app.get("/api/config")
 def get_config(_auth: None = Depends(_require_api_auth)):
     # Deliberately omit config_path — we do not expose internal filesystem
@@ -9066,6 +9258,8 @@ def _delete_all_recordings_sync() -> dict:
                 continue
             audio_path = _recording_audio_path(p.name, target_dir=d)
             screens_path = screen_sessions.recording_screens_dir(d, p.stem)
+            words_path = voice_feedback.sidecar_path(d, p.stem)
+            words_path = words_path if words_path.is_file() else None
             # Every medium is moved aside under a ``.tmp-<hex>`` name
             # BEFORE the transcript goes, so a failure anywhere up to the
             # transcript's unlink puts all of it back (S-06/BM-11). The
@@ -9075,7 +9269,7 @@ def _delete_all_recordings_sync() -> dict:
             # recording was counted deleted.
             moved_aside: list[tuple[Path, Path]] = []
             try:
-                for original in (audio_path, screens_path):
+                for original in (audio_path, screens_path, words_path):
                     if original is None:
                         continue
                     aside = original.with_name(f"{original.name}.tmp-{uuid.uuid4().hex}")
@@ -9182,6 +9376,8 @@ def _read_recording_payload(p: "Path", target_dir: Optional["Path"] = None) -> d
         # ``_resolve_recordings_dir()`` and reporting has_audio=false
         # for every entry in custom archives.
         **_recording_audio_payload(p.name, target_dir=archive_dir),
+        # Solo's original view: the take's every word is filed beside it.
+        "has_words": voice_feedback.sidecar_path(archive_dir, p.stem).is_file(),
         # Screen mode: the screenshot file names, in shot order, served by
         # GET /api/recordings/{name}/screens/{file}. Empty for any other
         # recording.
@@ -9205,6 +9401,27 @@ async def get_recording(
     target_dir = _resolve_recordings_target_dir(archive_dir, create=False) if str(archive_dir or "").strip() else None
     p = _recording_path_or_404(recording_name, target_dir=target_dir)
     return await asyncio.to_thread(_read_recording_payload, p, target_dir)
+
+
+@app.get("/api/recordings/{recording_name}/words")
+def get_recording_words(
+    recording_name: str,
+    archive_dir: str = "",
+    _auth: None = Depends(_require_api_auth),
+):
+    """The original view: every word of the take with Solo's verdict, and the
+    words the owner marked when the recording is in the training set."""
+    target_dir = _resolve_recordings_target_dir(archive_dir, create=False) if str(archive_dir or "").strip() else None
+    p = _recording_path_or_404(recording_name, target_dir=target_dir)
+    words = voice_feedback.read_sidecar(voice_feedback.sidecar_path(p.parent, p.stem))
+    if not words:
+        raise HTTPException(status_code=404, detail="recording words not found")
+    take = TRAINING_SET.find(words)
+    return {
+        "words": words,
+        "marked": list(take.marks) if take else [],
+        "trainingId": take.id if take else None,
+    }
 
 
 def _recording_audio_file_or_404(recording_name: str, archive_dir: str) -> Path:
@@ -9473,6 +9690,7 @@ def _normalize_save_fields(
     model: object,
     language: object,
     spoken_text: object = None,
+    transcription_error: object = None,
 ) -> _SaveFields:
     """The text fields of a recording save, normalised ONCE for both save
     routes (BM-16): the title made one header line, the rest stripped,
@@ -9481,7 +9699,12 @@ def _normalize_save_fields(
     safe_provider = str(provider or "").strip()
     return _SaveFields(
         title=_normalize_recording_title(title),
-        source_text=_placeholder_source_text(str(source_text or "").strip(), safe_transcript, safe_provider),
+        source_text=_placeholder_source_text(
+            str(source_text or "").strip(),
+            safe_transcript,
+            safe_provider,
+            str(transcription_error or ""),
+        ),
         transcript_text=safe_transcript,
         provider=safe_provider,
         model=str(model or "").strip(),
@@ -9507,6 +9730,7 @@ def save_recording(
         model=payload.get("model"),
         language=payload.get("language"),
         spoken_text=payload.get("spoken_text"),
+        transcription_error=payload.get("transcription_error"),
     )
     title, source_text, transcript_text = fields.title, fields.source_text, fields.transcript_text
     provider, model, language = fields.provider, fields.model, fields.language
@@ -9570,6 +9794,7 @@ async def _save_recording_audio_source(
     screen_session_id: str = "",
     recorded_at_ms: float = 0.0,
     spoken_text: Optional[str] = None,
+    transcription_error: str = "",
 ) -> dict[str, Any]:
     """File a recording with its audio (save-with-audio, save-from-path).
 
@@ -9604,6 +9829,7 @@ async def _save_recording_audio_source(
         model=model,
         language=language,
         spoken_text=spoken_text,
+        transcription_error=transcription_error,
     )
     safe_title, safe_source_text, safe_transcript_text = fields.title, fields.source_text, fields.transcript_text
     safe_provider, safe_model, safe_language = fields.provider, fields.model, fields.language
@@ -9733,6 +9959,15 @@ async def _save_recording_audio_source(
         # backup only survives here on the happy path (no rollback).
         if save_completed and audio_backup is not None and audio_backup.exists():
             _best_effort_unlink(audio_backup, context="recording audio backup cleanup")
+    # A live take's words (and Solo's verdict on each) go beside it, named by
+    # the recording's own stem so whatever follows the recording follows them.
+    take_words = voice_feedback.pop_take_words(str(live_session_id or "").strip())
+    if take_words:
+        try:
+            await asyncio.to_thread(voice_feedback.write_sidecar, target_dir, stem, take_words)
+        except OSError as e:
+            logger.warning("recording save: the words sidecar was not written: %s", e)
+
     def _file_the_saved_recording() -> tuple[Optional[dict[str, Any]], str, int]:
         # Same thread rule as above (BM-12): moving screenshots (a copy
         # across volumes), the retention scan of the whole folder and the
@@ -9821,6 +10056,7 @@ async def save_recording_with_audio(
     screen_session_id: str = Form(""),
     recorded_at_ms: str = Form(""),
     spoken_text: Optional[str] = Form(None),
+    transcription_error: str = Form(""),
 ):
     orig_name = _normalize_filename(file.filename or "recording.wav")
     return await _save_recording_audio_source(
@@ -9840,6 +10076,7 @@ async def save_recording_with_audio(
         screen_session_id=_form_text(screen_session_id, ""),
         recorded_at_ms=_form_float(recorded_at_ms),
         spoken_text=_form_default_value(spoken_text, None),
+        transcription_error=_form_text(transcription_error, ""),
     )
 
 
@@ -9897,6 +10134,7 @@ async def save_recording_from_path(
         live_session_id="",
         recorded_at_ms=_form_float((payload or {}).get("recorded_at_ms")),
         spoken_text=(payload or {}).get("spoken_text"),
+        transcription_error=str((payload or {}).get("transcription_error") or ""),
     )
     if consume_source_path and _is_backend_owned_upload_path(source_path):
         _best_effort_unlink(source_path, context="recording consumed upload source cleanup")

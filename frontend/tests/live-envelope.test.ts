@@ -126,6 +126,17 @@ describe("parseLiveFinalEnvelope reads a dual-stream Deepgram stop", () => {
   });
 });
 
+describe("parseLiveFinalEnvelope reads what Solo did", () => {
+  it("adopts the verdict in stats.solo and leaves a plain envelope without one", () => {
+    const withSolo = parseLiveFinalEnvelope(
+      { ...fixture.deepgramStream, stats: { solo: { removedWords: 4, failed: false } } },
+      normalizeSegment,
+    );
+    expect(withSolo.solo).toEqual({ removedWords: 4, overlapWords: 0, overlapFailed: false, failed: false, unlearned: false });
+    expect(parseLiveFinalEnvelope(fixture.deepgramStream, normalizeSegment).solo).toBeUndefined();
+  });
+});
+
 describe("parseLiveFinalEnvelope reads a local-assist stop", () => {
   const parsed = parseLiveFinalEnvelope(fixture.localAssist, normalizeSegment);
 

@@ -26,7 +26,7 @@
 // Pure — desktop/shortcut-runtime.test.js.
 
 const REQUIRED_SLOTS = Object.freeze(["record", "paste"]);
-const OPTIONAL_SLOTS = Object.freeze(["screen", "screenShot"]);
+const OPTIONAL_SLOTS = Object.freeze(["screen", "screenShot", "feedback"]);
 
 function normalizeShortcutSet(set) {
   const src = set && typeof set === "object" ? set : {};

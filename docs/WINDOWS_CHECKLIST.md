@@ -226,7 +226,7 @@ Linux: тот же контракт, тот же файл `desktop/window-lifecy
 Файл: `%APPDATA%\transcriptor\main.log` (аналог
 `~/Library/Application Support/transcriptor/main.log` на macOS).
 
-- [ ] **`[paste-auto] app="…" pid=… method=vbs_paste|pwsh_fallback
+- [ ] **`[paste-auto] app="…" pid=… method=win_sendinput
       verified=0 reason="…" len=…`** — одна строка на завершённую
       попытку вставки: какое приложение было целью, какой метод
       сработал, подтверждение (всегда `0` на Windows, см. пункт 7),

@@ -327,13 +327,29 @@
               it read as misplaced rather than as the third control in a
               row of three.
             -->
+            <!--
+              Solo's one control: the same button Rec is, beside it, because
+              both answer "what does the next take do". Pressing it keeps one
+              voice: the take is transcribed whole and the other voices are
+              dropped from the transcript afterwards.
+            -->
+            <div class="top-item top-item-solo" id="soloItem" hidden>
+              <span class="lbl">Solo</span>
+              <button class="btn record-toggle-btn solo-toggle-btn" id="soloToggleBtn" type="button"
+                aria-pressed="false" title="Solo" disabled>
+                <span class="record-toggle-dot" aria-hidden="true"></span>
+                <span class="record-toggle-label" id="soloToggleLabel">Solo</span>
+              </button>
+            </div>
             <div class="top-item top-item-record">
               <span class="lbl">Rec</span>
-              <button class="btn record-toggle-btn" id="recordToggleBtn" type="button"
-                aria-pressed="false" title="Start recording">
-                <span class="record-toggle-dot" aria-hidden="true"></span>
-                <span class="record-toggle-label" id="recordToggleLabel">Record</span>
-              </button>
+              <div class="record-controls">
+                <button class="btn record-toggle-btn" id="recordToggleBtn" type="button"
+                  aria-pressed="false" title="Start recording">
+                  <span class="record-toggle-dot" aria-hidden="true"></span>
+                  <span class="record-toggle-label" id="recordToggleLabel">Record</span>
+                </button>
+              </div>
             </div>
           </div>
         </div>
@@ -350,6 +366,20 @@
                 </div>
               </div>
             </div>
+            <!--
+              What Solo did to the take just stopped: the words of other voices
+              it removed, or that it could not tell. Written by ./src/solo-note
+              (empty text means nothing to say).
+            -->
+            <div class="pane-note" id="soloNote" hidden></div>
+            
+            <!--
+              What the microphone hears: the spectrum moves for anybody in the
+              room. Shown only while a recording runs.
+            -->
+            <div class="live-meter" id="liveMeter" hidden>
+              <div class="live-meter-spectrum" id="liveMeterSpectrum" aria-hidden="true"></div>
+            </div>
             <pre class="out" id="liveOutput" data-placeholder="Waiting for audio..."></pre>
           </div>
           <div class="split-gap" id="splitGap"></div>
@@ -363,6 +393,13 @@
                   </label>
                 </div>
               </div>
+              <!--
+                What actually produced this text. The model select says what
+                the user asked for; with no provider key the desk recognises
+                locally and the select keeps saying Deepgram, which read as
+                "Deepgram works" when nothing had been sent to it at all.
+              -->
+              <div class="pane-note" id="liveSourceNote" hidden></div>
               <div class="pane-head-row pane-head-row-bottom pane-toolbar-row">
                 <div class="pane-actions pane-toolbar-actions pane-toolbar-actions-transcribe">
                   <div class="pane-control-group pane-control-group-primary">
@@ -565,6 +602,14 @@
                 <button class="btn btn-ghost recording-reveal-btn" id="recordingRevealBtn" type="button"
                   aria-label="Reveal saved file in folder" title="Reveal saved file in folder" hidden>
                   Reveal in folder
+                </button>
+                <button class="btn btn-ghost" id="recordingOriginalBtn" type="button" aria-pressed="false"
+                  title="Show every word of the take, including the ones Solo dropped" hidden>
+                  Original
+                </button>
+                <button class="btn btn-ghost" id="recordingResetMarksBtn" type="button"
+                  title="Forget the words you marked as yours in this take" hidden>
+                  Reset marks
                 </button>
                 <button class="icon-btn" id="recordingCopyBtn" type="button" aria-label="Copy recording text"
                   title="Copy">
@@ -791,6 +836,35 @@
                   step="1" /></label>
             </div>
           </div>
+          <!--
+            Solo. One switch, what has been learned, and Forget. The voice is
+            learned only by the feedback press: select your own words and press
+            the hotkey, many times. Nothing here records.
+          -->
+          <div class="card card-voice">
+            <div class="card-header">
+              <div class="card-header-copy">
+                <h2>Solo</h2>
+              </div>
+            </div>
+            <div class="field-stack">
+              <label class="toggle-inline">
+                <span>Keep only my voice</span>
+                <input id="voiceSoloSwitch" type="checkbox" disabled />
+              </label>
+              <!-- Written by renderVoiceMask(); "Checking…" is the one frame
+                   before the store answers. -->
+              <p class="settings-note" id="voiceProfilesNote">Checking…</p>
+              <p class="settings-note" id="voiceLearned"></p>
+              <p class="settings-note" id="voiceHint">Select your words and press
+                <span class="shortcut-keys" id="voiceHotkey"></span>. Solo learns your voice over many presses.</p>
+              <div class="settings-save-status settings-save-status-warning" id="voiceProfilesError"
+                hidden></div>
+            </div>
+            <div class="btn-row">
+              <button class="btn btn-ghost" id="voiceForgetBtn" type="button" disabled>Forget</button>
+            </div>
+          </div>
           <div class="card card-recordings">
             <div class="card-header">
               <div class="card-header-copy">
@@ -858,6 +932,12 @@
               <label class="field">
                 <span class="lbl">Paste (click to change)</span>
                 <button class="shortcut-btn" id="shortcutPaste" type="button" data-shortcut-id="paste">
+                  <span class="shortcut-keys"></span>
+                </button>
+              </label>
+              <label class="field">
+                <span class="lbl">This is mine — select words in a transcript, press this, and Solo learns your voice from them</span>
+                <button class="shortcut-btn" id="shortcutFeedback" type="button" data-shortcut-id="feedback">
                   <span class="shortcut-keys"></span>
                 </button>
               </label>
@@ -1005,7 +1085,8 @@
       </div>
     </div>
   </div>
+
   <script type="module" src="/src/main.tsx"></script>
-</body>
+  </body>
 
 </html>

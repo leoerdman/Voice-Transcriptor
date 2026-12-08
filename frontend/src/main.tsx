@@ -255,6 +255,21 @@ import {
 import { BoundedChunkWindow, capturedHoursLabel, pcmWavDurationSec } from "./pcm-capture";
 import { draftSpokenText, parsePromotedTake, planTakeRecovery, type PromotedTake } from "./take-recovery";
 import {
+  VOICE_EMPTY,
+  normalizeVoice,
+  voiceView,
+  type VoiceStatus,
+} from "./voice-profiles-section";
+import { soloNoteText } from "./solo-note";
+import { normalizeOriginal, originalView, resetMarksVisible, type OriginalWords } from "./recording-original";
+import { liveSourceNote } from "./live-source-note";
+import {
+  SPECTRUM_BARS,
+  meterIsQuiet,
+  spectrumBars,
+  spectrumEdges,
+} from "./live-meter";
+import {
   EMPTY_SCREEN_ANNOTATION,
   annotateTranscript,
   hasScreenAnnotation,
@@ -410,6 +425,7 @@ interface AppConfig {
       shortcut_paste?: string;
       shortcut_screen?: string;
       shortcut_screen_shot?: string;
+      shortcut_feedback?: string;
       /**
        * Screen mode records plain clicks: a ring on the next screenshot and
        * a `[🖱 клик …]` mark in the text. Absent means on (the shipped
@@ -725,14 +741,16 @@ type ShortcutStatusPayload = {
   paste?: ShortcutSlotStatus;
   screen?: ShortcutSlotStatus;
   screenShot?: ShortcutSlotStatus;
+  feedback?: ShortcutSlotStatus;
   screenModeSupported?: boolean;
   macFnState?: boolean | null;
   platform?: string;
 };
 type ShortcutPair = { record: string; paste: string };
 // Every hotkey slot. ``screen`` / ``screenShot`` are screen mode's
-// (macOS only) and are empty where the platform has no default.
-type ShortcutId = "record" | "paste" | "screen" | "screenShot";
+// (macOS only) and are empty where the platform has no default; ``feedback``
+// is Solo's "this is mine" press (docs/SOLO.md section 7).
+type ShortcutId = "record" | "paste" | "screen" | "screenShot" | "feedback";
 type ShortcutSet = Record<ShortcutId, string>;
 /**
  * `screenModeOnly`: bound only while a screen-mode take runs (desktop
@@ -744,11 +762,12 @@ const SHORTCUT_SLOTS: ReadonlyArray<{ id: ShortcutId; buttonId: string; label: s
   { id: "paste", buttonId: "shortcutPaste", label: "Paste" },
   { id: "screen", buttonId: "shortcutScreen", label: "Screen mode" },
   { id: "screenShot", buttonId: "shortcutScreenShot", label: "Screenshot", screenModeOnly: true },
+  { id: "feedback", buttonId: "shortcutFeedback", label: "This is mine" },
 ];
 type ShortcutDefaultsManifest = {
   platformDefaults: {
-    darwin: ShortcutPair & { screen?: string; screenShot?: string };
-    default: ShortcutPair & { screen?: string; screenShot?: string };
+    darwin: ShortcutPair & { screen?: string; screenShot?: string; feedback: string };
+    default: ShortcutPair & { screen?: string; screenShot?: string; feedback: string };
   };
   legacy: {
     unpressablePaste: string;
@@ -977,6 +996,7 @@ declare global {
         paste: string;
         screen: string;
         screenShot: string;
+        feedback: string;
       }) => boolean;
       recordToggle?: () => boolean;
       revealRecording?: (payload: { name: string; archiveDir: string }) => boolean;
@@ -1484,6 +1504,17 @@ const UI_TOKENS = {
       confirmMs: 1_500,
       marginMs: 800,
       maxWaitMs: 11_000,
+    },
+    /**
+     * The same wait with Solo on: the backend announces the attribution
+     * pass's budget (about 0.05 s per second of take), and a stop that gave
+     * up at 11 s would save a transcript of everyone. Ten minutes covers a
+     * three-hour take; the envelope still ends the wait the moment it lands.
+     */
+    soloEnvelope: {
+      confirmMs: 1_500,
+      marginMs: 800,
+      maxWaitMs: 600_000,
     },
   },
   drain: {
@@ -2654,8 +2685,30 @@ const keySavedState: Record<RemoteProvider, boolean> = {
 // carries it. Outside the desktop shell (the page opened in a browser, the
 // Vite dev server) there is no token and every API call fails here — the
 // backend is reachable with full rights only through the app's own window.
+//
+// The one deliberate exception is a link the shell prints when it is asked to
+// (`-BrowserLink`): the token travels in the URL fragment, which a browser never
+// sends to a server and never writes to a proxy's log, and it is stripped from
+// the address bar the moment it has been read. It dies with the backend's
+// process, so the link is a session, not a password.
+const tokenFromFragment = (): string => {
+  const hash = window.location.hash.replace(/^#/, "");
+  if (!hash) return "";
+  const params = new URLSearchParams(hash);
+  const token = (params.get("token") || "").trim();
+  if (token) {
+    params.delete("token");
+    const rest = params.toString();
+    const cleaned = `${window.location.pathname}${window.location.search}${rest ? `#${rest}` : ""}`;
+    window.history.replaceState(null, "", cleaned);
+  }
+  return token;
+};
+
+const bootToken = tokenFromFragment();
+
 const apiToken = (): string => {
-  const token = (window.__TRANSCRIPTOR_API_TOKEN || "").trim();
+  const token = (window.__TRANSCRIPTOR_API_TOKEN || bootToken || "").trim();
   if (!token) {
     throw new Error("API token is missing. Restart app.");
   }
@@ -4144,6 +4197,7 @@ async function apiPost<T>(
   if (!r.ok) throw new Error(await parseError(r));
   return (await r.json()) as T;
 }
+
 
 async function apiPut<T>(
   url: string,
@@ -6474,6 +6528,7 @@ function collectUiPreferences(): NonNullable<NonNullable<AppConfig["preferences"
     shortcut_paste: currentShortcuts.paste,
     shortcut_screen: currentShortcuts.screen,
     shortcut_screen_shot: currentShortcuts.screenShot,
+    shortcut_feedback: currentShortcuts.feedback,
     screen_clicks: readScreenClicksEnabled(),
     bluetooth_builtin_mic: readBluetoothBuiltinMicEnabled(),
     mic_hold: readMicHoldSetting(),
@@ -6502,6 +6557,7 @@ const DEFAULT_SHORTCUTS: ShortcutSet = {
   paste: PLATFORM_SHORTCUT_DEFAULTS.paste,
   screen: PLATFORM_SHORTCUT_DEFAULTS.screen || "",
   screenShot: PLATFORM_SHORTCUT_DEFAULTS.screenShot || "",
+  feedback: PLATFORM_SHORTCUT_DEFAULTS.feedback,
 };
 let currentShortcuts: ShortcutSet = { ...DEFAULT_SHORTCUTS };
 let activeShortcutBtn: HTMLButtonElement | null = null;
@@ -6514,6 +6570,7 @@ function postShortcutBridgeMessage(action: ShortcutBridgeAction, shortcuts: Shor
     paste: shortcuts.paste,
     screen: shortcuts.screen,
     screenShot: shortcuts.screenShot,
+    feedback: shortcuts.feedback,
   });
 }
 
@@ -6556,6 +6613,8 @@ function shortcutSlot(id: string | undefined): (typeof SHORTCUT_SLOTS)[number] |
 
 function updateAllShortcutDisplays(): void {
   for (const slot of SHORTCUT_SLOTS) updateShortcutDisplay(slot.buttonId, currentShortcuts[slot.id]);
+  // Solo's hint names the feedback hotkey as it is configured.
+  renderShortcutKeys($("voiceHotkey"), currentShortcuts.feedback);
 }
 
 function updateShortcutDisplay(btnId: string, accelerator: string): void {
@@ -7576,6 +7635,7 @@ async function loadCfg(): Promise<void> {
     if (rawPaste) currentShortcuts.paste = rawPaste;
     currentShortcuts.screen = String(ui.shortcut_screen || "").trim() || DEFAULT_SHORTCUTS.screen;
     currentShortcuts.screenShot = migrated.screenShot || DEFAULT_SHORTCUTS.screenShot;
+    currentShortcuts.feedback = String(ui.shortcut_feedback || "").trim() || DEFAULT_SHORTCUTS.feedback;
     updateAllShortcutDisplays();
     if (didMigrate) {
       // Persist + signal Electron to re-register globalShortcut with
@@ -8263,6 +8323,210 @@ $("deepgramKeytermsInput").addEventListener("change", () => {
   void flushUiPreferencesSaveNow().then(() => refreshAutoKeyterms());
 });
 
+// ── Settings → Solo ────────────────────────────────────────────────────────
+//
+// One switch, what was learned, one Forget. The view is
+// src/voice-profiles-section.ts; this is the part that reads the store and
+// carries out a press. A voice is never learned here: it comes from the
+// feedback press (select your words, press the hotkey, many times).
+
+let voiceStatus: VoiceStatus = VOICE_EMPTY;
+/**
+ * Whether `voiceStatus` came from the store.
+ *
+ * A failed read leaves the same empty payload a genuinely empty store would,
+ * and the card would then say "nothing learned" about a store nobody read.
+ * This is the one bit that tells the two apart, and it is false until the
+ * first answer arrives.
+ */
+let voiceKnown = false;
+/** Set while one of this section's requests is in flight. */
+let voiceBusy = false;
+
+function setVoiceError(message: string): void {
+  const node = $("voiceProfilesError");
+  const text = String(message || "").trim();
+  node.textContent = text;
+  node.hidden = !text;
+}
+
+/** The feedback hotkey as it is drawn on the keycaps, for sentences. */
+function feedbackHotkeyText(): string {
+  return acceleratorToDisplayTokens(currentShortcuts.feedback, _isMacRenderer).join(" + ");
+}
+
+/** The note, the switch, the topbar's button and Forget. */
+function renderVoice(): void {
+  const view = voiceView(voiceStatus, { unknown: !voiceKnown });
+  $("voiceProfilesNote").textContent = view.summary;
+  $("voiceLearned").textContent = view.learned;
+
+  const button = $("soloToggleBtn") as HTMLButtonElement;
+  button.setAttribute("aria-pressed", String(view.checked));
+  button.classList.toggle("is-on", view.checked);
+  button.disabled = view.disabled || voiceBusy;
+  // The words the button has no room for.
+  button.setAttribute("aria-label", view.summary);
+  button.title = view.summary;
+  $("soloItem").hidden = view.disabled;
+
+  const toggle = $("voiceSoloSwitch") as HTMLInputElement;
+  toggle.checked = view.checked;
+  toggle.disabled = view.disabled || voiceBusy;
+  ($("voiceForgetBtn") as HTMLButtonElement).disabled =
+    view.disabled || voiceBusy || voiceStatus.takes === 0;
+}
+
+/** One request against the store, and the answer painted. */
+async function writeVoice(run: () => Promise<unknown>, failure: string): Promise<void> {
+  voiceBusy = true;
+  renderVoice();
+  try {
+    voiceStatus = normalizeVoice(await run());
+    voiceKnown = true;
+    setVoiceError("");
+  } catch (e) {
+    setVoiceError(sanitizeUiErrorMessage(e, failure));
+    await refreshVoice(false);
+  } finally {
+    voiceBusy = false;
+    renderVoice();
+  }
+}
+
+async function refreshVoice(clearError = true): Promise<void> {
+  try {
+    voiceStatus = normalizeVoice(await apiGet<unknown>("/api/voice"));
+    voiceKnown = true;
+    if (clearError) setVoiceError("");
+  } catch (e) {
+    // An unreachable backend is not evidence that nothing is learned: the
+    // card falls back to "could not read" rather than painting an answer.
+    voiceStatus = VOICE_EMPTY;
+    voiceKnown = false;
+    setVoiceError(sanitizeUiErrorMessage(e, "Could not read Solo's state."));
+  }
+  renderVoice();
+}
+
+async function setSolo(on: boolean): Promise<void> {
+  if (voiceBusy) return;
+  await writeVoice(() => apiPost<unknown>("/api/voice/solo", { on }), "Could not switch Solo.");
+}
+
+async function forgetVoice(): Promise<void> {
+  if (voiceBusy) return;
+  if (
+    !window.confirm(
+      "Forget your voice?\n\nSolo has to learn it again before it can silence anyone. " +
+        "Your recordings stay in History.",
+    )
+  ) {
+    return;
+  }
+  await writeVoice(() => apiDelete<unknown>("/api/voice"), "Could not forget your voice.");
+}
+
+$("soloToggleBtn").addEventListener("click", () => {
+  void setSolo($("soloToggleBtn").getAttribute("aria-pressed") !== "true");
+});
+$("voiceSoloSwitch").addEventListener("change", () => {
+  void setSolo(($("voiceSoloSwitch") as HTMLInputElement).checked);
+});
+$("voiceForgetBtn").addEventListener("click", () => {
+  void forgetVoice();
+});
+
+// ---- The live meter, while a recording runs --------------------------------
+//
+// The spectrum is what the microphone hears — every voice in the room — and
+// it decides nothing.
+
+let meterAnalyser: AnalyserNode | null = null;
+let meterSource: MediaStreamAudioSourceNode | null = null;
+let meterFrame = 0;
+let meterBins: Float32Array<ArrayBuffer> | null = null;
+let meterEdges: number[] = [];
+const meterBars: HTMLElement[] = [];
+
+function meterBarNodes(): HTMLElement[] {
+  const strip = $("liveMeterSpectrum");
+  if (meterBars.length === 0) {
+    for (let i = 0; i < SPECTRUM_BARS; i += 1) {
+      const bar = document.createElement("span");
+      bar.className = "live-meter-bar";
+      strip.appendChild(bar);
+      meterBars.push(bar);
+    }
+  }
+  return meterBars;
+}
+
+function paintMeterSpectrum(): void {
+  const analyser = meterAnalyser;
+  const bins = meterBins;
+  if (!analyser || !bins) return;
+  analyser.getFloatFrequencyData(bins);
+  const bars = spectrumBars(bins, meterEdges);
+  const nodes = meterBarNodes();
+  for (let i = 0; i < nodes.length; i += 1) {
+    nodes[i].style.height = `${Math.max(1, bars[i] * 100)}%`;
+  }
+  $("liveMeterSpectrum").classList.toggle("is-quiet", meterIsQuiet(bars));
+}
+
+function meterTick(): void {
+  meterFrame = 0;
+  if (!meterAnalyser) return;
+  // A hidden window still records: the bars are the only thing that can wait.
+  if (!document.hidden) paintMeterSpectrum();
+  meterFrame = requestAnimationFrame(meterTick);
+}
+
+/**
+ * Attach the meter to the live capture.
+ *
+ * Its own source node on the same stream: the capture graph already feeds a
+ * worklet and a recorder, and an analyser that reads without connecting to the
+ * destination costs one node and changes nothing those two hear.
+ */
+function startLiveMeter(ctx: AudioContext, stream: MediaStream): void {
+  stopLiveMeter();
+  try {
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 1024;
+    analyser.smoothingTimeConstant = 0.6;
+    const source = ctx.createMediaStreamSource(stream);
+    source.connect(analyser);
+    meterAnalyser = analyser;
+    meterSource = source;
+    meterBins = new Float32Array(analyser.frequencyBinCount);
+    meterEdges = spectrumEdges(ctx.sampleRate, analyser.frequencyBinCount);
+    meterBarNodes();
+    $("liveMeter").hidden = false;
+    if (meterFrame === 0) meterFrame = requestAnimationFrame(meterTick);
+  } catch (e) {
+    // A meter is a courtesy: a browser that refuses a second source node must
+    // not cost the user their recording.
+    console.debug("live meter unavailable", e);
+    $("liveMeter").hidden = true;
+  }
+}
+
+function stopLiveMeter(): void {
+  if (meterFrame !== 0) {
+    cancelAnimationFrame(meterFrame);
+    meterFrame = 0;
+  }
+  try {
+    meterSource?.disconnect();
+  } catch { /* already disconnected */ }
+  meterSource = null;
+  meterAnalyser = null;
+  meterBins = null;
+  $("liveMeter").hidden = true;
+}
+
 let recordingItems: RecordingItem[] = [];
 let selectedRecordingName = "";
 let selectedRecordingArchiveDir = "";
@@ -8429,8 +8693,90 @@ async function showRecordingViewerScreens(
   row.hidden = !row.childElementCount;
 }
 
+// Solo's Original view of the open recording (./recording-original): every
+// word of the take, the dropped ones dimmed and the marked ones lit. The
+// transcript text is kept so the toggle can put it back.
+let recordingTranscriptText = "";
+let recordingOriginalSource: { name: string; archiveDir: string } | null = null;
+let recordingOriginal: OriginalWords | null = null;
+
+function paintRecordingOriginal(): void {
+  const body = $("recordingContent");
+  const original = recordingOriginal;
+  ($("recordingOriginalBtn") as HTMLButtonElement).setAttribute("aria-pressed", original ? "true" : "false");
+  $("recordingResetMarksBtn").hidden = !resetMarksVisible(original);
+  if (!original) {
+    body.textContent = recordingTranscriptText;
+    return;
+  }
+  const nodes: (string | HTMLElement)[] = [];
+  originalView(original).forEach((word, i) => {
+    if (i) nodes.push(" ");
+    const span = document.createElement("span");
+    span.textContent = word.text;
+    if (word.dropped) {
+      span.className = "word-dropped";
+      span.title = word.reason;
+    }
+    if (word.marked) span.classList.add("word-marked");
+    nodes.push(span);
+  });
+  body.replaceChildren(...nodes);
+}
+
+/** The viewer shows another recording (or none): the Original view is closed. */
+function setRecordingOriginalSource(source: { name: string; archiveDir: string } | null, transcript = ""): void {
+  recordingOriginalSource = source;
+  recordingOriginal = null;
+  recordingTranscriptText = transcript;
+  $("recordingOriginalBtn").hidden = !source;
+  paintRecordingOriginal();
+}
+
+async function loadRecordingOriginal(): Promise<void> {
+  const source = recordingOriginalSource;
+  if (!source) return;
+  const params = source.archiveDir ? `?archive_dir=${encodeURIComponent(source.archiveDir)}` : "";
+  try {
+    const payload = await apiGet<unknown>(`/api/recordings/${encodeURIComponent(source.name)}/words${params}`);
+    if (recordingOriginalSource !== source) return;
+    recordingOriginal = normalizeOriginal(payload);
+  } catch (e) {
+    if (recordingOriginalSource !== source) return;
+    console.warn("Recording words fetch failed", e);
+    recordingOriginal = null;
+    const meta = $("recordingMeta");
+    meta.textContent = `${meta.textContent} · Could not load the original`;
+  }
+  paintRecordingOriginal();
+}
+
+$("recordingOriginalBtn").addEventListener("click", () => {
+  if (recordingOriginal) {
+    recordingOriginal = null;
+    paintRecordingOriginal();
+  } else {
+    void loadRecordingOriginal();
+  }
+});
+
+$("recordingResetMarksBtn").addEventListener("click", () => {
+  const trainingId = recordingOriginal?.trainingId;
+  if (!trainingId) return;
+  void (async () => {
+    try {
+      await apiDelete<unknown>(`/api/voice/training/${encodeURIComponent(trainingId)}`);
+    } catch (e) {
+      console.warn("Reset marks failed", e);
+    }
+    await loadRecordingOriginal();
+    void refreshVoice(false);
+  })();
+});
+
 function resetRecordingViewer(placeholder: string = UI_COPY.recordings.viewerPlaceholder): void {
   clearRecordingViewerScreens();
+  setRecordingOriginalSource(null);
   $("recordingTitleLabel").textContent = UI_COPY.recordings.viewerTitlePlaceholder;
   $("recordingMeta").textContent = "";
   $("recordingContent").setAttribute("aria-busy", "false");
@@ -8447,6 +8793,7 @@ function resetRecordingViewer(placeholder: string = UI_COPY.recordings.viewerPla
 
 function setRecordingViewerLoading(displayName: string, willLoadAudio = false): void {
   clearRecordingViewerScreens();
+  setRecordingOriginalSource(null);
   $("recordingTitleLabel").textContent = displayName || "Loading recording";
   $("recordingMeta").textContent = "Loading…";
   $("recordingContent").setAttribute("aria-busy", "true");
@@ -9200,6 +9547,7 @@ async function openRecording(name: string, archiveDir = "", options: OpenRecordi
       display_text: string;
       source_file?: string;
       has_audio?: boolean;
+      has_words?: boolean;
       audio_name?: string;
       audio_size_bytes?: number;
       screens?: string[];
@@ -9213,7 +9561,18 @@ async function openRecording(name: string, archiveDir = "", options: OpenRecordi
     $("recordingMeta").textContent = `${fmtDateTime(r.modified_at)} · ${fmtBytes(r.size_bytes || 0)}`;
     $("recordingContent").setAttribute("aria-busy", "false");
     $("recordingContent").setAttribute("data-placeholder", UI_COPY.resultPlaceholder);
-    $("recordingContent").textContent = r.display_text || r.content || "";
+    const transcriptText = r.display_text || r.content || "";
+    $("recordingContent").textContent = transcriptText;
+    if (options.silent && previousSelectedKey === requestKey && recordingOriginalSource) {
+      // A silent refresh of the recording already open keeps its Original view.
+      recordingTranscriptText = transcriptText;
+      paintRecordingOriginal();
+    } else {
+      setRecordingOriginalSource(
+        r.has_words ? { name, archiveDir: String(r.archive_dir || effectiveArchiveDir).trim() } : null,
+        transcriptText,
+      );
+    }
     const isStillThisRecording = (): boolean =>
       requestSeq === recordingOpenRequestSeq && selectedRecordingKey() === requestKey;
     if (!(options.silent && previousSelectedKey === requestKey && recordingViewerScreenUrls.length)) {
@@ -9290,6 +9649,7 @@ async function openRecording(name: string, archiveDir = "", options: OpenRecordi
     // the failure there put "Could not open this recording…" on the
     // user's clipboard as if it were their transcript.
     $("recordingContent").setAttribute("data-placeholder", message);
+    setRecordingOriginalSource(null);
     $("recordingContent").textContent = "";
     const player = $("recordingAudio") as HTMLAudioElement;
     player.pause();
@@ -9312,6 +9672,9 @@ async function saveRecordingText(opts: {
   transcriptText: string;
   /** ./recording-save ``spokenText``. */
   spokenText?: string;
+  /** ./recording-save ``transcriptionError``: why a provider produced no
+   *  transcript, stored in History as a failure instead of "no speech". */
+  transcriptionError?: string;
   provider: string;
   model: string;
   language: string;
@@ -9362,6 +9725,7 @@ async function saveRecordingText(opts: {
     sourceText,
     transcriptText,
     spokenText: opts.spokenText === undefined ? undefined : opts.spokenText.trim(),
+    transcriptionError: opts.transcriptionError,
     provider: opts.provider,
     model: opts.model,
     language: opts.language,
@@ -9694,7 +10058,10 @@ $("retranscribeBtn").addEventListener("click", async () => {
         $("finalOutput").textContent = `${msg}${triedSuffix}${firstShort ? ` First: ${firstShort}.` : ""}`;
       } else {
         const tried = view.kind === "empty" && view.tried.length ? ` (tried: ${view.tried.join(", ")})` : "";
-        $("finalOutput").textContent = `Re-transcribe returned empty result${tried}.`;
+        const firstMsg = view.kind === "empty" && view.firstError !== undefined
+          ? (view.firstError instanceof Error ? view.firstError.message : String(view.firstError || "")).split("\n")[0].slice(0, 200).trim()
+          : "";
+        $("finalOutput").textContent = `Re-transcribe returned empty result${tried}.${firstMsg ? ` First: ${firstMsg}.` : ""}`;
       }
     }
   } catch (e) {
@@ -11536,11 +11903,25 @@ function syncLiveOutputFromState(): void {
   scheduleLiveOutputRender();
 }
 
+/**
+ * Draw what Solo did to the take just stopped, or clear the line.
+ *
+ * The wording is the unit-tested pure function in ./solo-note; this only
+ * decides whether there is a line at all.
+ */
+function setSoloNote(text: string): void {
+  const el = $("soloNote");
+  if (el.textContent !== text) el.textContent = text;
+  el.hidden = text === "";
+}
+
 function resetLiveDraftState(): void {
   livePreviewFloorText = "";
   liveDraftText = "";
   liveDraftDisplayText = "";
   liveInterimText = "";
+  // A Solo note belongs to the take that produced it.
+  setSoloNote("");
   syncLiveOutputFromState();
 }
 
@@ -11621,7 +12002,9 @@ function announceFinalizeBudget(token: string, value: FinalizeBudgetAnnouncement
  */
 function waitForLiveEnvelopeWithAnnouncedBudget(token: string): Promise<LiveFinalEnvelope | null> {
   const tEnv = performance.now();
-  const deadlineConfig = UI_TOKENS.finalize.announcedEnvelope;
+  const deadlineConfig = voiceStatus.solo
+    ? UI_TOKENS.finalize.soloEnvelope
+    : UI_TOKENS.finalize.announcedEnvelope;
   return new Promise((resolve) => {
     let settled = false;
     let timerId: number | null = null;
@@ -12076,6 +12459,14 @@ async function prepareLiveSession(startAttemptSeq: number): Promise<LiveStartSes
   resetLiveDraftState();
   clearLiveStreamState();
   const sessionWsMode = resolveLiveWsMode(activeLiveSessionSnapshot);
+    // Said once per recording, from the mode that actually ran: the model
+    // select keeps naming what was asked for, not what answered.
+    const liveSourceText = liveSourceNote(
+      sessionWsMode === "deepgram-stream" ? "deepgram-stream" : "local-assist",
+      readProviderSelection(),
+    );
+    $("liveSourceNote").textContent = liveSourceText;
+    $("liveSourceNote").hidden = liveSourceText === "";
   liveTranscriptBuffers.delete(sessionUiToken);
   ensureLiveTranscriptBuffer(sessionUiToken, sessionWsMode);
   setBusy(true, sessionUiToken);
@@ -12636,6 +13027,9 @@ async function connectLiveCapture(session: LiveStartSession, capture: LiveCaptur
     throwIfStartCancelled();
     recordedWebmChunks = [];
     try {
+    // A spectrum that started a second late would miss the first word of
+    // every take; the meter reads the same stream the recorder does.
+    startLiveMeter(sessionAc, stream);
       mediaRecorder = new MediaRecorder(stream, { mimeType: "audio/webm;codecs=opus" });
       // MediaRecorder emits one chunk per second (see ``start(1000)``
       // below). The same 2h recording-window limit applies: if a
@@ -13068,6 +13462,9 @@ async function stopLive(
   const deepgramReachabilityHint = effectiveProvider === "deepgram";
   const modelValue = liveSnapshot.model;
   const sourceLiveText = getSessionCanonicalLiveSourceText(sessionUiToken);
+  // Solo was on for this take: only the backend's envelope is filtered, so a
+  // transcript from any other source is said to hold every voice.
+  const soloOnAtStop = voiceStatus.solo;
   // The stop entry snapshot is intentionally not the SSOT: final/interim
   // events can still arrive while the socket drains and the audio is saved.
   let latestSourceLiveText = sourceLiveText;
@@ -13989,6 +14386,7 @@ async function stopLive(
       provider === "deepgram" && recordedSec > 0 && recordedSec <= UI_TOKENS.finalize.shortRecordingMaxSec
         ? LIVE_SHORT_EMPTY_RECOVERY_TIMEOUT_MS
         : LIVE_DEFAULT_EMPTY_RECOVERY_TIMEOUT_MS;
+    let recoveryResult: SavedDecodeResult | null = null;
     const recoverFromEmptyTranscriptInner = async (reason: string, signal?: AbortSignal): Promise<string> => {
       await audioSaveApplied;
       console.log(`[trace recover] enter reason="${reason}" persistedRecordingName="${persistedRecordingName}" hasInMemoryFile=${!!transcribeInputFile}`);
@@ -14013,6 +14411,7 @@ async function stopLive(
           }, sessionUiToken);
         },
       });
+      recoveryResult = decoded;
       return decoded.text;
     };
     // Public helper: wraps the inner chain in a hard timeout so a
@@ -14194,7 +14593,23 @@ async function stopLive(
           `No final envelope (${failure}).`,
         );
         transcriptSource = transcriptRaw ? "ondisk-fallback" : "none";
-        if (!transcriptRaw) transcriptionFailure = explainNetworkError(failure, "Couldn't transcribe");
+        if (!transcriptRaw) {
+          const view = recoveryResult ? savedDecodeFailureView(recoveryResult) : null;
+          if (view?.kind === "error") {
+            const msg = explainNetworkError(view.error, "Couldn't transcribe", {
+              suggestLocalFallback: !view.localTried,
+            });
+            const firstMsg = view.firstError === undefined
+              ? ""
+              : view.firstError instanceof Error ? view.firstError.message : String(view.firstError || "");
+            const firstShort = firstMsg.split("\n")[0].slice(0, 200).trim();
+            transcriptionFailure = `${msg}${firstShort ? ` First: ${firstShort}.` : ""}`;
+          } else if (view?.kind === "empty" && view.firstError !== undefined) {
+            transcriptionFailure = explainNetworkError(view.firstError, "Couldn't transcribe");
+          } else {
+            transcriptionFailure = explainNetworkError(failure, "Couldn't transcribe");
+          }
+        }
         patchCurrentRecordingSummary({
           title: provisionalTitle,
           status: transcriptRaw
@@ -14289,6 +14704,11 @@ async function stopLive(
       `source=${transcriptSource} wsFramesNeverSent=${wsFramesNeverSent} ` +
       `${describeLiveFinalStats(finalEnvelopeStats)}`,
     );
+    if (isCurrentUiSession(sessionUiToken)) {
+      // Only the backend's envelope carries Solo's verdict.
+      const solo = transcriptSource === "envelope" ? liveFinalSlots.get(sessionUiToken)?.envelope?.solo : undefined;
+      setSoloNote(soloNoteText(solo, soloOnAtStop, feedbackHotkeyText()));
+    }
     if (builtInBarelyHeard) warnBuiltInMicBarelyHeard(captureLevel, recordedMs);
     // The final pass produced nothing, but the live preview held speech:
     // the take ends on what it kept (./stop-epilogue) — shown in the
@@ -14415,6 +14835,7 @@ async function stopLive(
       spokenTranscript: plainTranscriptRaw,
       transcriptText: transcriptRaw,
       provider,
+      transcriptionError: transcriptionFailure,
     });
     patchCurrentRecordingSummary({
       title,
@@ -16683,3 +17104,11 @@ function renderUploadResultPane(): void {
 }
 
 setupUploadView();
+
+// Solo: the topbar's button and the card both read the store, so it is
+// read at boot as well as on every visit to Settings. The read waits for
+// the boot sequence, which is where this page is given its API token -
+// asked any earlier it answers 401 and paints "could not read".
+void recordingsBootstrapRun.then(() => {
+  void refreshVoice();
+});

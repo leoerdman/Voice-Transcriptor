@@ -42,6 +42,11 @@ describe("planRecordingSave (FU-21)", () => {
     }
   });
 
+  it("carries a provider failure into History", () => {
+    const plan = planRecordingSave(input({ transcriptionError: "Deepgram is unreachable." }));
+    expect(plan.fields.transcription_error).toBe("Deepgram is unreachable.");
+  });
+
   it("refuses a screen session on a save without the audio file instead of dropping it", () => {
     expect(() => planRecordingSave(input({ screenSessionId: "scr-1" }))).toThrow(/screen/);
     expect(() => planRecordingSave(input({ audioSourcePath: "/a.wav", screenSessionId: "scr-1" }))).toThrow(/screen/);

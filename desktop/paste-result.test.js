@@ -6,79 +6,57 @@
 // goes through. Run: node --test desktop/  (or npm test in desktop/).
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
-const { StringDecoder } = require("node:string_decoder");
 
-const { childStreamEncoding, stripBom } = require("./child-io");
 const {
   MAC_VERIFICATION,
   macVerificationOf,
   lastLineOf,
   pasteSentReceipt,
-  isVbsPasteSuccess,
-  parseVbsPasteOutcome,
-  isPwshPasteFallbackSuccess,
+  parseWinSendInputOutcome,
   isLinuxPasteSuccess,
   parseMacPasteOutcome,
   evaluatePasteOutcome,
 } = require("./paste-result");
 
-test("vbs: requires BOTH a zero exit code AND the OK:vbs-paste marker", () => {
-  assert.equal(isVbsPasteSuccess({ ok: true, stdout: "OK:vbs-paste" }), true);
-  // The exact regression from BUGS_AUDIT §6.1: cscript exits 0 but the
-  // script never got to the SendKeys line (e.g. AppActivate failed
-  // before the fix that makes it Quit 2).
-  assert.equal(isVbsPasteSuccess({ ok: true, stdout: "" }), false);
-  assert.equal(isVbsPasteSuccess({ ok: true, stdout: "ERR:activate" }), false);
-  // Marker present but the process itself reported failure (non-zero exit).
-  assert.equal(isVbsPasteSuccess({ ok: false, stdout: "OK:vbs-paste" }), false);
+const winOut = (stdout, extra = {}) => evaluatePasteOutcome({ method: "win_sendinput", ok: true, stdout, ...extra });
+
+test("win_sendinput: requires BOTH a zero exit code AND the OK:pwsh-paste verdict", () => {
+  assert.equal(winOut("OK:pwsh-paste").success, true);
+  assert.equal(winOut("OK:pwsh-paste").verified, false);
+  assert.equal(winOut("").success, false, "a script that printed nothing did not paste");
+  assert.equal(winOut("OK:pwsh-paste", { ok: false }).success, false);
+  assert.equal(winOut("\r\nOK:pwsh-paste\r\n").success, true, "surrounding whitespace is tolerated");
 });
 
-test("vbs: tolerates surrounding whitespace/newlines from cscript", () => {
-  assert.equal(isVbsPasteSuccess({ ok: true, stdout: "\r\nOK:vbs-paste\r\n" }), true);
+test("windows: the verdict is the last line, as on macOS - a marker inside other text is not an OK", () => {
+  assert.equal(winOut("SendKeys failed: NOT OK: target gone").success, false);
+  assert.equal(winOut("OK:pwsh-paste\r\nERR:activate").success, false);
+  assert.equal(winOut("SENT:pwsh-paste\r\nERR:sendinput:sent=0 err=5").success, false, "the script's own ERR outranks its receipt");
+  assert.equal(winOut("MODS:waitedMs=4 stillHeld=none\r\nSENT:pwsh-paste\r\nOK:pwsh-paste\r\n").success, true);
 });
 
-test("vbs: fed the bytes cscript //U actually writes, decoded the way runCommand decodes them", () => {
-  // This test used to hand the detector a hand-typed UTF-8 "OK:vbs-paste"
-  // — a shape the pipeline could not produce. cscript is launched with
-  // //U, so it writes UTF-16LE with a BOM; runCommand decoded every child
-  // stream as UTF-8, and the receipt arrived as "O\0K\0:\0v\0…". The
-  // detector said false for every SUCCESSFUL paste, the ladder fell
-  // through to the PowerShell fallback and sent a second Ctrl+V. Going
-  // through the real encoding decision is what keeps this test honest.
-  const wire = Buffer.concat([
-    Buffer.from([0xff, 0xfe]),
-    Buffer.from("OK:vbs-paste\r\n", "utf16le"),
-  ]);
-  const encoding = childStreamEncoding("cscript", ["//Nologo", "//B", "//U", "paste.vbs"]);
-  const stdout = stripBom(new StringDecoder(encoding).end(wire));
-
-  assert.equal(isVbsPasteSuccess({ ok: true, stdout }), true);
-  assert.equal(evaluatePasteOutcome({ method: "vbs_paste", ok: true, stdout }).success, true);
-
-  // And the failure marker survives the same round trip.
-  const errWire = Buffer.concat([
-    Buffer.from([0xff, 0xfe]),
-    Buffer.from("ERR:activate\r\n", "utf16le"),
-  ]);
-  const errOut = stripBom(new StringDecoder(encoding).end(errWire));
-  assert.equal(isVbsPasteSuccess({ ok: true, stdout: errOut }), false);
+test("win_sendinput: a receipt after a wall-clock kill counts as pasted-but-unverified", () => {
+  const r = parseWinSendInputOutcome({ ok: false, stdout: "MODS:waitedMs=4 stillHeld=none\r\nSENT:pwsh-paste", stderr: "\nTimed out" });
+  assert.equal(r.success, true, "retrying here would paste a second time");
+  assert.equal(r.sent, true);
+  assert.equal(r.verified, false, "nothing verified it - the clipboard must not be restored");
+  assert.equal(r.reason, "SENT:pwsh-paste");
 });
 
-test("pwsh fallback: ok + any OK: marker succeeds", () => {
-  assert.equal(isPwshPasteFallbackSuccess({ ok: true, stdout: "OK:pwsh-paste" }), true);
-  assert.equal(isPwshPasteFallbackSuccess({ ok: true, stdout: "" }), false);
-  assert.equal(isPwshPasteFallbackSuccess({ ok: false, stdout: "OK:pwsh-paste" }), false);
+test("win_sendinput: a completed paste reports the receipt it saw and the OK verdict", () => {
+  const r = parseWinSendInputOutcome({ ok: true, stdout: "SENT:pwsh-paste\r\nOK:pwsh-paste\r\n", stderr: "" });
+  assert.equal(r.success, true);
+  assert.equal(r.sent, true);
+  assert.equal(r.reason, "OK:pwsh-paste", "the verdict is the last line, not the receipt");
 });
 
-test("windows: the verdict is the last line, as on macOS — a marker inside other text is not an OK", () => {
-  // An error text that happens to contain "OK:" is not the script's
-  // success line; the macOS parser never accepted it and neither may
-  // the Windows ones.
-  assert.equal(isPwshPasteFallbackSuccess({ ok: true, stdout: "SendKeys failed: NOT OK: target gone" }), false);
-  assert.equal(isPwshPasteFallbackSuccess({ ok: true, stdout: "OK:pwsh-paste\r\nERR:activate" }), false);
-  assert.equal(isVbsPasteSuccess({ ok: true, stdout: "OK:vbs-paste\r\nERR:activate" }), false);
-  assert.equal(isVbsPasteSuccess({ ok: true, stdout: "SENT:vbs-paste\r\nOK:vbs-paste\r\n" }), true);
+test("win_sendinput: a refusal before the keystroke is a plain failure with its reason", () => {
+  const r = parseWinSendInputOutcome({ ok: false, stdout: "ERR:activate", stderr: "" });
+  assert.equal(r.success, false);
+  assert.equal(r.sent, false);
+  assert.equal(r.reason, "ERR:activate");
 });
+
 
 test("linux: exit code is the only signal (no protocol string)", () => {
   assert.equal(isLinuxPasteSuccess({ ok: true }), true);
@@ -216,16 +194,9 @@ test("mac: every ERR: the scripts emit is a failure, not a crash", () => {
   assert.equal(parseMacPasteOutcome({ ok: true, stdout: "ERR:something-new" }).success, false);
 });
 
-test("evaluatePasteOutcome dispatches vbs_paste like isVbsPasteSuccess", () => {
-  const r = evaluatePasteOutcome({ method: "vbs_paste", ok: true, stdout: "OK:vbs-paste" });
-  assert.equal(r.success, true);
-  assert.equal(r.verified, false);
-  const fail = evaluatePasteOutcome({ method: "vbs_paste", ok: true, stdout: "ERR:activate" });
-  assert.equal(fail.success, false);
-});
-
-test("evaluatePasteOutcome dispatches pwsh_paste_fallback", () => {
-  assert.equal(evaluatePasteOutcome({ method: "pwsh_paste_fallback", ok: true, stdout: "OK:pwsh-paste" }).success, true);
+test("evaluatePasteOutcome dispatches win_sendinput", () => {
+  assert.equal(evaluatePasteOutcome({ method: "win_sendinput", ok: true, stdout: "OK:pwsh-paste" }).success, true);
+  assert.equal(evaluatePasteOutcome({ method: "win_sendinput", ok: true, stdout: "ERR:activate" }).success, false);
 });
 
 test("evaluatePasteOutcome dispatches each linux method by ok alone", () => {
@@ -283,45 +254,6 @@ test("evaluatePasteOutcome falls back to ok-only for an unknown method", () => {
   assert.equal(evaluatePasteOutcome({ method: "something-new", ok: false, stdout: "" }).success, false);
 });
 
-test("vbs: a receipt after a wall-clock kill counts as pasted-but-unverified", () => {
-  // cscript's launch can spend 1-3 s in Defender's real-time scan, so the
-  // per-attempt bound can kill the process between SendKeys and the final
-  // Echo. `sent` used to be hardcoded false for this method and stderr was
-  // never even passed in, so that kill looked like a kill before the
-  // keystroke — the ladder retried and the target got the transcript twice.
-  const r = parseVbsPasteOutcome({
-    ok: false,
-    stdout: "SENT:vbs-paste",
-    stderr: "\nTimed out",
-  });
-  assert.equal(r.success, true, "retrying here would paste a second time");
-  assert.equal(r.sent, true);
-  assert.equal(r.verified, false, "nothing verified it — the clipboard must not be restored");
-  assert.equal(r.reason, "SENT:vbs-paste");
-});
-
-test("vbs: a completed paste reports the receipt it saw and the OK verdict", () => {
-  const r = parseVbsPasteOutcome({
-    ok: true,
-    stdout: "SENT:vbs-paste\r\nOK:vbs-paste\r\n",
-    stderr: "",
-  });
-  assert.equal(r.success, true);
-  assert.equal(r.sent, true);
-  assert.equal(r.reason, "OK:vbs-paste", "the verdict is the last line, not the receipt");
-  assert.deepEqual(
-    evaluatePasteOutcome({ method: "vbs_paste", ok: true, stdout: "SENT:vbs-paste\r\nOK:vbs-paste", stderr: "" }),
-    r,
-  );
-});
-
-test("vbs: no receipt and no OK is still a plain failure", () => {
-  const r = parseVbsPasteOutcome({ ok: true, stdout: "ERR:activate", stderr: "" });
-  assert.equal(r.success, false);
-  assert.equal(r.sent, false);
-  assert.equal(r.reason, "ERR:activate");
-});
-
 test("the paste protocol markers are defined once and shared by every reader", () => {
   // Renaming a marker in the script used to leave every test green while
   // the production parse went blind.
@@ -348,16 +280,14 @@ test("the paste protocol markers are defined once and shared by every reader", (
 // DX-26: the Windows scripts print their markers from ./paste-protocol,
 // the same constants this parser reads — renaming a method there moves
 // the printer and the reader together.
-test("the markers the Windows scripts print are the ones the parser accepts", () => {
-  const { VBS_PASTE_SENT, VBS_PASTE_OK, PWSH_PASTE_OK } = require("./paste-protocol");
+test("the markers the Windows script prints are the ones the parser accepts", () => {
+  const { PWSH_PASTE_SENT, PWSH_PASTE_OK } = require("./paste-protocol");
   const { buildPwshPasteFallbackScript } = require("./windows-paste-fallback");
-  // The VBS echoes the receipt, then the verdict (main.js tryPasteToFocusedField).
-  assert.equal(isVbsPasteSuccess({ ok: true, stdout: `${VBS_PASTE_SENT}\r\n${VBS_PASTE_OK}\r\n` }), true);
-  assert.equal(pasteSentReceipt({ stdout: `${VBS_PASTE_SENT}\r\n` }), VBS_PASTE_SENT);
-  const pwsh = buildPwshPasteFallbackScript({ hwndHex: "1A2B" });
-  const printed = /Write-Output "(OK:[^"]+)"/.exec(pwsh)?.[1];
-  assert.equal(printed, PWSH_PASTE_OK);
-  assert.equal(isPwshPasteFallbackSuccess({ ok: true, stdout: `${printed}\r\n` }), true);
+  const script = buildPwshPasteFallbackScript({ hwndHex: "1A2B" });
+  const printed = [...script.matchAll(/Write-Output "((?:OK|SENT):[^"]+)"/g)].map((m) => m[1]);
+  assert.deepEqual(printed, [PWSH_PASTE_SENT, PWSH_PASTE_OK], "the receipt, then the verdict");
+  assert.equal(pasteSentReceipt({ stdout: `${PWSH_PASTE_SENT}\r\n` }), PWSH_PASTE_SENT);
+  assert.equal(winOut(`${PWSH_PASTE_SENT}\r\n${PWSH_PASTE_OK}\r\n`).success, true);
   const mainSource = require("node:fs").readFileSync(require("node:path").join(__dirname, "main.js"), "utf8");
   assert.doesNotMatch(mainSource, /"OK:(vbs|pwsh)-paste"|"ERR:activate"/, "main.js types no marker literal");
 });

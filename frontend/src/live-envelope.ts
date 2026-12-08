@@ -36,6 +36,7 @@
  */
 
 import type { LiveCoverageReport } from "./live-coverage";
+import { parseSoloOutcome, type SoloOutcome } from "./solo-note";
 
 /** ``source`` values the backend can put on an envelope. */
 export const DEEPGRAM_LIVE_SOURCE = "deepgram-live";
@@ -104,6 +105,8 @@ export interface LiveFinalEnvelopeFields<Segment> {
   /** The last second of audio a DECODER (never an interim) reported. */
   coveredEndSec?: number;
   stats?: LiveFinalStats;
+  /** ``stats.solo``: what Solo removed from this transcript, when it ran. */
+  solo?: SoloOutcome;
 }
 
 /**
@@ -229,6 +232,7 @@ export function parseLiveFinalEnvelope<Segment>(
     streamedSec: parseOptionalNonNegativeNumber(obj.streamedSec),
     coveredEndSec: parseOptionalNonNegativeNumber(obj.coveredEndSec),
     stats: parseLiveFinalStats(obj.stats),
+    solo: parseSoloOutcome(obj.stats),
   };
 }
 

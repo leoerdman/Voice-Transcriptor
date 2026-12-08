@@ -11,20 +11,22 @@ const path = require("node:path");
 
 const { parseShortcutMessage, resolveRevealTarget, SHORTCUT_ACTIONS } = require("./renderer-requests");
 
-test("a shortcut message keeps the four slots, trimmed and bounded, and nothing else", () => {
+test("a shortcut message keeps the five slots, trimmed and bounded, and nothing else", () => {
   const out = parseShortcutMessage({
     action: " update ",
     record: "  Alt+Left ",
     paste: "Alt+Up",
     screen: "Alt+Right",
     screenShot: "x".repeat(200),
+    feedback: " Alt+Up ",
     nonce: "ignored",
     extra: { evil: true },
   });
-  assert.deepEqual(Object.keys(out.message).sort(), ["action", "paste", "record", "screen", "screenShot"]);
+  assert.deepEqual(Object.keys(out.message).sort(), ["action", "feedback", "paste", "record", "screen", "screenShot"]);
   assert.equal(out.message.action, "update");
   assert.equal(out.message.record, "Alt+Left");
   assert.equal(out.message.screenShot.length, 96);
+  assert.equal(out.message.feedback, "Alt+Up");
 });
 
 test("a shortcut message with an unknown verb or no object is refused", () => {

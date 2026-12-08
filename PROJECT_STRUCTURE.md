@@ -18,7 +18,7 @@ Voice Transcriptor/
 ├── .python-version                # Python version the shipped runtime is built with (SSOT)
 ├── contracts/                     # cross-domain wire fixtures: live-final-envelope.json, live-defaults.json, screen-session.json (fail the build on drift)
 ├── .env.example                   # user-facing environment-variable SSOT
-├── docs/                          # PRODUCT.md, VISION.md, ROADMAP.md, OPTIMIZATION.md, TASKS_2026-11-23.md (open-task registry), install guides, research/; archive/ holds past session handoffs and audit ledgers
+├── docs/                          # PRODUCT.md, VISION.md, ROADMAP.md, OPTIMIZATION.md, TASKS_2026-11-23.md (open-task registry), install guides, SOLO.md (the Solo contract), BACKLOG.md, research/; archive/ holds past session handoffs and audit ledgers
 ├── backend/                       # FastAPI backend and transcription pipeline
 ├── frontend/                      # Vite/TypeScript renderer
 └── desktop/                       # Electron shell and package config
@@ -65,6 +65,9 @@ backend/
 ├── recording_names.py         # recording file-name SSOT: `YYYYMMDD-HHMMSS[-xxxx]` from the recording's local time; recognises legacy `<timestamp>__<title>` stems
 ├── screen_sessions.py         # screen-mode screenshots SSOT: staging → `<stem>.screens` beside the recording, serving, orphan sweep (retention shares the audio rule)
 ├── live_envelope.py           # the `final` WebSocket envelope: one shape, one constructor
+├── voice_attribution.py       # Solo: CAM++ embeddings of word spans, clustered with the owner's anchors, plus the pyannote overlap detector; says which words of a finished take are the owner's (docs/SOLO.md)
+├── voice_profiles.py          # the Solo flag on disk (the voice itself is the training set in voice_feedback.py)
+├── voice_feedback.py          # Solo's feedback: the words sidecar of every live take, the "this is mine" matcher, and the training set (the takes the owner marked, their cached embeddings, the newest-10 / 600 MB cycle) the anchors are derived from
 ├── async_tasks.py             # ending started asyncio tasks without ending the awaiting coroutine (one owner of the pattern)
 ├── http_retry.py              # remote request retry handling
 ├── jobs.py                    # in-memory job store and cancellation
@@ -127,6 +130,9 @@ frontend/
     ├── gated-poll.ts                 # conditional-polling scheduler SSOT (pure, timer-injected)
     ├── error-text.ts                 # readable text for thrown values SSOT (pure)
     ├── list-window.ts                # history-list windowing policy SSOT (pure)
+    ├── solo-note.ts                  # what Solo did to the take just stopped: words of other voices removed, or that it could not tell (pure)
+    ├── recording-original.ts         # History's Original view: every word of a take, dropped ones dimmed, marked ones lit, Reset marks visibility (pure)
+    ├── voice-profiles-section.ts     # Settings → Solo: the switch, what was learned, and what the lines under the heading say (pure)
     └── update-check.ts               # GitHub release detection (Level 1), version compare (pure)
 ```
 
@@ -183,6 +189,7 @@ desktop/
 ├── backend-serving.js              # whether the backend serves right now (starting/serving/down/failed), and loading a backend-served page once it does (pure, node --test)
 ├── window-liveness.js              # the one owner of "a window's page is alive": every window's render-process-gone → restore or recreate; child-process-gone logged (pure, node --test; Electron probe in window-liveness.electron.test.js)
 ├── log-retention.js                # which main.log archives the boot sweep deletes: newest 10, at most 50 MB (user decision; pure, node --test)
+├── win-front-helper.js             # the Windows front-window helper's PowerShell program + spawn args (-EncodedCommand, stdin carries requests only)
 ├── backend-auth.js                 # the backend API token: minted per launch, passed in the backend's env, handed only to the main window over IPC (pure, node --test)
 ├── private-log.js                  # main.log appends: the file is created 0600, an older world-readable one tightened once (pure, node --test)
 ├── single-flight.js                # at most one run of an operation at a time; check and claim in one step (engine install, the recording-state probe) (pure, node --test)
@@ -193,6 +200,7 @@ desktop/
 ├── own-process.js                  # the one "is this our own app" rule, from the app's name, for the activation and paste-target checks (pure, node --test)
 ├── renderer-epoch.js               # which renderer a recording id belongs to, so a reloaded renderer's ids are never confused (pure, node --test)
 ├── shortcut-runtime.js             # the accelerators bound right now and how a Settings update changes them (pure, node --test)
+├── selection-feedback.js           # Solo's "this is mine" press: copy the front app's selection, read it back, ask the backend (pure, node --test)
 ├── capsule-geometry.js             # the recording capsule's window size and placement (pure, node --test)
 ├── capsule-wave-scroll.js          # the capsule waveform's motion: a bar's place is a function of time alone (pure, injected into the page, node --test)
 ├── capsule-power.js                # the capsule window's idle cost (throttling on while hidden) and its press-to-visible metric line
