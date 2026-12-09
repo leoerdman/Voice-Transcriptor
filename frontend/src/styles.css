@@ -2166,10 +2166,16 @@ textarea:focus-visible,
   to { transform: rotate(360deg); }
 }
 
+/* One card per row, each the full width of the page, at every window size
+   (owner, 2026-12-10: "Local models is the first row, API Keys the
+   second, and so on"). A two-column grid left a tall card beside a short
+   one with an empty hole under the short one, and cut every card's line
+   length in half. ``minmax(0, 1fr)`` lets a card shrink with the window
+   instead of forcing a horizontal scroll. */
 .settings {
   padding: var(--page-gutter);
   display: grid;
-  grid-template-columns: repeat(2, minmax(320px, 1fr));
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--layout-gap-grid);
   overflow-y: auto;
   flex: 1;
@@ -2179,13 +2185,12 @@ textarea:focus-visible,
      sizes a flex-container card by a fictitious flex layout that
      under-reports its content (279px instead of 314px for Defaults),
      so taller cards painted their inputs outside the card border over
-     the next row. max-content measures real content; the stretch below
-     still equalizes cards within a row (BUG-27, verified by probe). */
+     the next row. max-content measures real content (BUG-27, verified
+     by probe). */
   grid-auto-rows: max-content;
 }
 
 .card {
-  grid-column: span 1;
   border: 1px solid var(--surface-border);
   border-radius: var(--radius);
   padding: var(--space-4);
@@ -2194,19 +2199,8 @@ textarea:focus-visible,
   display: flex;
   flex-direction: column;
   gap: 0;
-  /* ``align-self: stretch`` (the flex/grid default) lets each row
-     equalize its children's heights. The previous ``align-self:
-     start`` made each settings card fit its intrinsic content, so
-     cards with 2 inputs and cards with 4 inputs rendered at very
-     different heights in the same row — the "в настройках все
-     разного размера" complaint. A comfortable floor via
-     ``min-height`` absorbs short content. */
-  align-self: stretch;
-  min-height: 220px;
-}
-
-.card-shortcuts {
-  grid-column: span 1;
+  /* No height floor: with one card per row there is no neighbour to
+     match, so a card is as tall as its content. */
 }
 
 .card-header {
@@ -2492,12 +2486,9 @@ textarea:focus-visible,
 /* ── Settings → Command line ─────────────────────────────────────────
    The cards hold shell commands and a paragraph meant to be pasted into
    an agent's prompt. Both are long, and neither may be re-wrapped into
-   something that no longer runs — so the card spans the settings grid
-   and each command scrolls on its own axis rather than wrapping. */
-.card-cli {
-  grid-column: 1 / -1;
-}
-
+   something that no longer runs — so each command scrolls on its own
+   axis rather than wrapping (the card is full width like every
+   settings card). */
 .cli-cards {
   display: flex;
   flex-direction: column;
@@ -3149,15 +3140,6 @@ canvas {
   .topbar-row {
     min-width: 0;
   }
-
-  .settings {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  .card,
-  .card-shortcuts {
-    grid-column: span 1;
-  }
 }
 
 @media (max-width: 980px) {
@@ -3187,19 +3169,6 @@ canvas {
   }
 
   .stats-split {
-    grid-template-columns: 1fr;
-  }
-
-  .settings {
-    grid-template-columns: 1fr;
-  }
-
-  .card,
-  .card-shortcuts {
-    grid-column: 1 / -1;
-  }
-
-  .card-shortcuts .field-stack {
     grid-template-columns: 1fr;
   }
 }
