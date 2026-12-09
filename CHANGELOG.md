@@ -3,6 +3,13 @@
 All notable changes to Transcriptor are documented here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.6.46] - 2026-12-10
+
+### Changed
+
+- **Lines on the screen have no edge any more, except white.** The light edge around red, yellow and the other colours got in the way of reading the marks; only a white line keeps a thin black edge so it shows on light pages. The big numbers stay as they are.
+- **Settings are one card per row, each the full width of the window.** Local models first, then API Keys, then the rest, one under another — no half-empty column beside a tall card.
+
 ## [1.6.45] - 2026-12-10
 
 ### Changed
