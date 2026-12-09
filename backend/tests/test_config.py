@@ -412,7 +412,7 @@ class BluetoothBuiltinMicMigrationTests(SchemaStampTests):
         self._write({"schema_version": 2, "preferences": {"ui": ui}})
         self.config_mod.load_config()
         on_disk = json.loads(self.config_mod.CONFIG_PATH.read_text(encoding="utf-8"))
-        self.assertEqual(on_disk["schema_version"], 3)
+        self.assertEqual(on_disk["schema_version"], self.config_mod.SCHEMA_VERSION)
         return on_disk["preferences"]["ui"]
 
     def test_a_stored_true_from_the_old_default_is_dropped(self):
@@ -427,6 +427,36 @@ class BluetoothBuiltinMicMigrationTests(SchemaStampTests):
         self._write({"schema_version": 3, "preferences": {"ui": {"bluetooth_builtin_mic": True}}})
         cfg = self.config_mod.load_config()
         self.assertIs(cfg["preferences"]["ui"]["bluetooth_builtin_mic"], True)
+
+
+class ScreenPdfMigrationTests(SchemaStampTests):
+    """v4: the 1.6.43-1.6.44 default ``screen_pdf: true`` is dropped, so a
+    screen take's result reads as the new default, text."""
+
+    def _ui_after_load(self, ui: dict, version: int = 3) -> dict:
+        self._write({"schema_version": version, "preferences": {"ui": ui}})
+        self.config_mod.load_config()
+        on_disk = json.loads(self.config_mod.CONFIG_PATH.read_text(encoding="utf-8"))
+        self.assertEqual(on_disk["schema_version"], 4)
+        return on_disk["preferences"]["ui"]
+
+    def test_a_stored_true_from_the_old_default_is_dropped(self):
+        ui = self._ui_after_load({"screen_pdf": True, "screen_clicks": True})
+        self.assertNotIn("screen_pdf", ui)
+        self.assertTrue(ui["screen_clicks"], "the other preferences are kept")
+
+    def test_a_stored_false_is_kept(self):
+        self.assertIs(self._ui_after_load({"screen_pdf": False})["screen_pdf"], False)
+
+    def test_a_v2_config_runs_both_steps(self):
+        ui = self._ui_after_load({"screen_pdf": True, "bluetooth_builtin_mic": True}, version=2)
+        self.assertNotIn("screen_pdf", ui)
+        self.assertNotIn("bluetooth_builtin_mic", ui)
+
+    def test_a_true_saved_at_v4_is_the_users_and_survives(self):
+        self._write({"schema_version": 4, "preferences": {"ui": {"screen_pdf": True}}})
+        cfg = self.config_mod.load_config()
+        self.assertIs(cfg["preferences"]["ui"]["screen_pdf"], True)
 
 
 class RendererOwnedUiPreferenceTests(SchemaStampTests):

@@ -65,7 +65,7 @@ logger = logging.getLogger(__name__)
 # AND add a `_migrate_vN_to_vM` branch in `_migrate_schema` to upgrade
 # older configs. Never re-use a previously-shipped version number —
 # downgrade detection relies on this being monotonic.
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 try:
     from cryptography.fernet import Fernet, InvalidToken
@@ -957,6 +957,8 @@ def _migrate_schema(cfg: Dict[str, Any]) -> Dict[str, Any]:
                 cfg = _migrate_v1_to_v2(cfg)
             elif version == 2:
                 cfg = _migrate_v2_to_v3(cfg)
+            elif version == 3:
+                cfg = _migrate_v3_to_v4(cfg)
             # Keep branches in ascending order, one per version step.
             else:
                 logger.error(
@@ -1011,6 +1013,32 @@ def _migrate_v2_to_v3(cfg: Dict[str, Any]) -> Dict[str, Any]:
             del ui["bluetooth_builtin_mic"]
             out["preferences"] = {**prefs, "ui": ui}
     out["schema_version"] = 3
+    return out
+
+
+def _migrate_v3_to_v4(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """v4 (1.6.45): a screen take's result is pasted as text unless the
+    user turns the PDF on (``preferences.ui.screen_pdf``).
+
+    1.6.43-1.6.44 shipped the PDF ON, and the renderer writes the whole
+    ``ui`` object on every preference save, so a stored ``true`` is in
+    practice that default rather than a choice — the same reasoning as
+    v3. The text digest is what the agents reading a take need: every
+    stroke's frame in percent, its marks beside the words, and no image
+    to open (owner, 2026-12-10: "по умолчанию текст"). A stored ``true``
+    is dropped and reads as the new default, text; a stored ``false`` is
+    already the default and is kept. A user who wants the PDF turns it on
+    again; from v4 on that ``true`` is theirs.
+    """
+    out = dict(cfg)
+    prefs = out.get("preferences")
+    if isinstance(prefs, dict):
+        ui = prefs.get("ui")
+        if isinstance(ui, dict) and ui.get("screen_pdf") is True:
+            ui = dict(ui)
+            del ui["screen_pdf"]
+            out["preferences"] = {**prefs, "ui": ui}
+    out["schema_version"] = 4
     return out
 
 
