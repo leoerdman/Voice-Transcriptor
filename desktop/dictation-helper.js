@@ -242,9 +242,11 @@ const NATIVE_PASTE = Object.freeze({
  * paste-capability's planModifierRelease: only the paste-last hotkey, which
  * fires with its chord still held, waits for the keys to come up.
  */
-function nativePasteRequest({ text, pid = 0, verify = false, modifierPlan = null } = {}) {
+function nativePasteRequest({ text, pid = 0, verify = false, modifierPlan = null, file = "" } = {}) {
   const waitForRelease = !!(modifierPlan && modifierPlan.needed && modifierPlan.canPoll);
   const releaseDeadlineMs = waitForRelease ? Math.max(0, Number(modifierPlan.deadlineMs) || 0) : 0;
+  // A file (screen mode's PDF) is pasted the way Finder's Copy puts one.
+  const attachment = String(file || "");
   return {
     fields: {
       text: String(text || ""),
@@ -254,6 +256,7 @@ function nativePasteRequest({ text, pid = 0, verify = false, modifierPlan = null
       pollMs: NATIVE_PASTE.pollMs,
       settleMs: NATIVE_PASTE.settleMs,
       gapMs: NATIVE_PASTE.gapMs,
+      ...(attachment ? { file: attachment } : {}),
     },
     timeoutMs: releaseDeadlineMs + NATIVE_PASTE.answerSlackMs,
   };

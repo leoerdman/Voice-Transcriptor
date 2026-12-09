@@ -52,6 +52,16 @@ struct PasteboardIO {
     guard board.setString(text, forType: .string) else { return nil }
     return board.changeCount
   }
+
+  /// A file, the way Finder's Copy puts one: its URL (`public.file-url`)
+  /// with its name as the plain text, so a composer that takes files
+  /// attaches it and a plain field gets the name. Returns the count the
+  /// write made.
+  func writeFile(_ url: URL) -> Int? {
+    board.clearContents()
+    guard board.writeObjects([url as NSURL]) else { return nil }
+    return board.changeCount
+  }
 }
 
 let systemPasteboard = PasteboardIO(board: NSPasteboard.general)

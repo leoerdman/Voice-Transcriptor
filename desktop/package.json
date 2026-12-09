@@ -1,6 +1,6 @@
 {
   "name": "transcriptor",
-  "version": "1.6.42",
+  "version": "1.6.43",
   "description": "Voice-to-text transcription with auto-paste",
   "author": "Leo Erdman",
   "license": "MIT",
@@ -53,6 +53,7 @@
       "paste-script.js",
       "paste-verification-policy.js",
       "recording-final-slot.js",
+      "screen-pdf.js",
       "transcript-signal.js",
       "clipboard-lease.js",
       "dictation-helper.js",

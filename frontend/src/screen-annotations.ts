@@ -138,6 +138,12 @@ export interface ScreenSection {
   heading: string;
   /** The frames of its strokes on one line; "" with none. */
   detail: string;
+  /** The heading without its file part, for a page of its own:
+   *  "Скрин 7 · 01:04–02:47". */
+  title: string;
+  /** Absolute path of the picture to show (the preview, else the first
+   *  original); "" when the screenshot was not saved. */
+  image: string;
 }
 
 /** Everything a screen take adds to its transcript. */
@@ -148,12 +154,15 @@ export interface ScreenAnnotation {
   header: string;
   /** One per screenshot, in time order. */
   sections: ReadonlyArray<ScreenSection>;
+  /** The take's folder (the manifest's); "" for none. */
+  dir: string;
 }
 
 export const EMPTY_SCREEN_ANNOTATION: ScreenAnnotation = Object.freeze({
   marks: Object.freeze([]),
   header: "",
   sections: Object.freeze([]),
+  dir: "",
 });
 
 export interface TimedSegment {
@@ -442,7 +451,8 @@ function shotSection(
   strokes: ReadonlyArray<NumberedStroke>,
 ): ScreenSection {
   const own = strokes.filter((s) => s.shot !== undefined && s.shot === event.shot);
-  const parts = [`### Скрин ${event.shot ?? ""}`, `${fmtOffset(spanStart)}–${fmtOffset(atMs)}`];
+  const title = [`Скрин ${event.shot ?? ""}`, `${fmtOffset(spanStart)}–${fmtOffset(atMs)}`];
+  const parts = [`### ${title[0]}`, title[1]];
   if (shotSaved(event)) {
     const files = event.files || [];
     const read = event.preview ? [event.preview, ...files.slice(1)] : files;
@@ -459,6 +469,8 @@ function shotSection(
     atMs,
     heading: parts.join(" · "),
     detail: frames.length ? `Штрихи: ${frames.join("; ")}` : "",
+    title: title.join(" · "),
+    image: shotSaved(event) ? event.preview || (event.files || [])[0] : "",
   };
 }
 
@@ -510,7 +522,7 @@ export function screenAnnotationFromManifest(manifest: ScreenManifest, fallbackS
     sections.push(shotSection(manifest, event, spanStart, atMs, strokes));
     spanStart = atMs;
   }
-  return { marks, header: header(manifest, sections.length, clicks.length > 0), sections };
+  return { marks, header: header(manifest, sections.length, clicks.length > 0), sections, dir: manifest.dir };
 }
 
 /** The annotation adds something to a transcript. */
@@ -656,4 +668,58 @@ export function annotateTranscript(
   const after = runs[annotation.sections.length];
   if (after) blocks.push(annotation.sections.length ? `${AFTER_LAST_SHOT_HEADING}\n${after}` : after);
   return blocks.filter((block) => block.trim()).join("\n\n");
+}
+
+/** One screenshot's page of a screen take's document. */
+export interface ScreenDocumentPage {
+  /** "Скрин 7 · 01:04–02:47" */
+  title: string;
+  /** The frames of its strokes on one line; "" with none. */
+  detail: string;
+  /** Absolute path of its picture; "" when it was not saved. */
+  image: string;
+  /** What was said up to it, since the previous one, marks in place. */
+  text: string;
+}
+
+/**
+ * A screen take's result as pages — what the desktop shell lays out as a
+ * PDF (desktop/screen-pdf.js validates it). The same header, sections and
+ * runs `annotateTranscript` joins into the text digest.
+ */
+export interface ScreenDocument {
+  /** The take's folder: every picture is in it, and the PDF goes there. */
+  dir: string;
+  /** The header (and, with nothing said, what stands for the words). */
+  intro: string;
+  pages: ScreenDocumentPage[];
+  /** What was said after the last screenshot; "" for nothing. */
+  after: string;
+}
+
+/**
+ * The document of a screen take: the text `annotateTranscript` would give,
+ * cut the same way, one page per screenshot. With nothing said
+ * ``opts.silence`` follows the header in the intro, as it heads the
+ * digest's body.
+ */
+export function screenDocumentFromTranscript(
+  text: string,
+  annotation: ScreenAnnotation,
+  opts: AnnotateOptions = {},
+): ScreenDocument {
+  const body = String(text || "").trim();
+  const runs = placeRuns(body, annotation, opts);
+  const silence = body ? "" : String(opts.silence || "").trim();
+  return {
+    dir: annotation.dir,
+    intro: [annotation.header, silence].filter(Boolean).join("\n\n"),
+    pages: annotation.sections.map((section, i) => ({
+      title: section.title,
+      detail: section.detail,
+      image: section.image,
+      text: runs[i] || "",
+    })),
+    after: runs[annotation.sections.length] || "",
+  };
 }

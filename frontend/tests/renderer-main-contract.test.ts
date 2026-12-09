@@ -875,7 +875,7 @@ describe("upload queue wiring for a failed History save (FQ-01/FQ-05/FQ-18)", ()
 describe("screen mode's record-clicks setting", () => {
   it("is a Settings toggle beside the screen-mode hotkeys, hidden with them", () => {
     expect(html).toMatch(/id="screenClicksField" hidden>[\s\S]*?id="screenClicksToggle" \/>/);
-    expect(mainTsx).toContain('["shortcutScreenField", "shortcutScreenShotField", "screenClicksField"]');
+    expect(mainTsx).toContain('["shortcutScreenField", "shortcutScreenShotField", "screenClicksField", "screenPdfField"]');
   });
 
   it("is saved with the preferences and loads off unless explicitly on", () => {
@@ -886,6 +886,35 @@ describe("screen mode's record-clicks setting", () => {
   it("a screen take reads it once at start and reports it with the take", () => {
     expect(mainTsxSlice("async function startLive(", "\n}\n")).toContain('liveScreenClicks = take.mode === "screen" && readScreenClicksEnabled();');
     expect(mainTsx).toMatch(/window\.__transcriptorLiveTake = \(\) => \(\{[\s\S]*?screenClicks: liveScreenClicks,/);
+  });
+});
+
+/**
+ * Screen mode's "result as PDF" setting (2026-12-10): one stored value
+ * (preferences.ui.screen_pdf, on unless explicitly false), read when a
+ * screen take's final transcript is published; the pages ride with that
+ * one final publish only (desktop/screen-pdf.js lays them out).
+ */
+describe("screen mode's result-as-PDF setting", () => {
+  it("is a Settings toggle beside the screen-mode hotkeys, hidden with them, on by default", () => {
+    expect(html).toMatch(/id="screenPdfField" hidden>[\s\S]*?id="screenPdfToggle" checked \/>/);
+    expect(mainTsx).toContain('["shortcutScreenField", "shortcutScreenShotField", "screenClicksField", "screenPdfField"]');
+  });
+
+  it("is saved with the preferences and loads on unless explicitly off", () => {
+    expect(mainTsxSlice("function collectUiPreferences(", "\n}\n")).toContain("screen_pdf: readScreenPdfEnabled(),");
+    expect(mainTsx).toContain('($("screenPdfToggle") as HTMLInputElement).checked = ui.screen_pdf !== false;');
+    expect(mainTsx).toContain('($("screenPdfToggle") as HTMLInputElement).addEventListener("change", () => queueUiPreferencesSave());');
+  });
+
+  it("the final transcript publish of a screen take carries its pages, cut like the text", () => {
+    const stop = mainTsxSlice("async function stopLive(", "\n}\n");
+    expect(stop).toMatch(/screenAnnotated && screenAnnotation\.sections\.length > 0 && readScreenPdfEnabled\(\)\s*\? screenDocumentFromTranscript\(/);
+    expect(stop).toContain("...(screenDocument ? { document: screenDocument } : {}),");
+    expect(mainTsx.match(/document: screenDocument/g)).toHaveLength(1);
+    expect(mainTsxSlice("function publishRecordingOutput(", "\n}\n")).toContain(
+      '...(isPasteReady && kind === "transcript" && signal.document ? { document: signal.document } : {}),',
+    );
   });
 });
 

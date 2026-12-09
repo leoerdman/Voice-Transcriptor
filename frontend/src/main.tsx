@@ -260,9 +260,12 @@ import {
   hasScreenAnnotation,
   parseScreenManifest,
   screenAnnotationFromManifest,
+  screenDocumentFromTranscript,
   screenSessionDurationMs,
   wordStartsFromSegments,
+  type AnnotateOptions,
   type ScreenAnnotation,
+  type ScreenDocument,
 } from "./screen-annotations";
 import {
   UPLOAD_QUEUE_RESTORE_FAILED_STATUS,
@@ -416,6 +419,14 @@ interface AppConfig {
        * default, user 2026-11-21); only an explicit `false` turns it off.
        */
       screen_clicks?: boolean;
+      /**
+       * A screen take's result is pasted as a PDF — one page per
+       * screenshot: the picture, then what was said up to it — instead of
+       * the text digest, which stays the fallback and what paste-last
+       * gives. Absent means on (the shipped default, user 2026-12-10);
+       * only an explicit `false` turns it off.
+       */
+      screen_pdf?: boolean;
       /**
        * While the system default input is a Bluetooth headset, record from
        * the Mac's built-in microphone (./capture-warm ``chooseCaptureDevice``).
@@ -922,6 +933,8 @@ declare global {
         kind: Exclude<RecordingFinalSignalKind, "">;
         /** "" or what the renderer is doing ("upscaling", "no-speech"). */
         phase: string;
+        /** A final screen transcript's pages, pasted as a PDF (desktop/screen-pdf.js). */
+        document?: ScreenDocument;
       }) => boolean;
       /**
        * Screen mode: end the main-process side of a stopping take and
@@ -6475,6 +6488,7 @@ function collectUiPreferences(): NonNullable<NonNullable<AppConfig["preferences"
     shortcut_screen: currentShortcuts.screen,
     shortcut_screen_shot: currentShortcuts.screenShot,
     screen_clicks: readScreenClicksEnabled(),
+    screen_pdf: readScreenPdfEnabled(),
     bluetooth_builtin_mic: readBluetoothBuiltinMicEnabled(),
     mic_hold: readMicHoldSetting(),
     // Upload tab — mirrors current DOM values. Optional-chained because
@@ -6581,7 +6595,7 @@ updateAllShortcutDisplays();
 function refreshShortcutConflictState(status: ShortcutStatusPayload): void {
   // The screen-mode rows exist only where the desktop shell supports it.
   const screenSupported = status.screenModeSupported === true;
-  for (const fieldId of ["shortcutScreenField", "shortcutScreenShotField", "screenClicksField"]) {
+  for (const fieldId of ["shortcutScreenField", "shortcutScreenShotField", "screenClicksField", "screenPdfField"]) {
     const field = document.getElementById(fieldId);
     if (field) field.hidden = !screenSupported;
   }
@@ -6816,6 +6830,10 @@ function renderMicHoldOptions(): void {
 
 function readScreenClicksEnabled(): boolean {
   return !!(document.getElementById("screenClicksToggle") as HTMLInputElement | null)?.checked;
+}
+
+function readScreenPdfEnabled(): boolean {
+  return !!(document.getElementById("screenPdfToggle") as HTMLInputElement | null)?.checked;
 }
 
 function readAutoSendEnterEnabled(): boolean {
@@ -7496,6 +7514,7 @@ async function loadCfg(): Promise<void> {
     const autoStopDbEl = $("autoStopSilenceDb") as HTMLInputElement;
     autoStopEnabledEl.checked = ui.auto_stop_silence_enabled === true;
     ($("screenClicksToggle") as HTMLInputElement).checked = ui.screen_clicks === true;
+    ($("screenPdfToggle") as HTMLInputElement).checked = ui.screen_pdf !== false;
     ($("bluetoothBuiltinMicToggle") as HTMLInputElement).checked = ui.bluetooth_builtin_mic === true;
     setMicHoldSetting(ui.mic_hold);
     autoStopSecondsEl.value = String(clampAutoStopSeconds(Number(ui.auto_stop_silence_seconds)));
@@ -7807,6 +7826,7 @@ async function handleKeyAction(provider: RemoteProvider): Promise<void> {
   });
 });
 ($("screenClicksToggle") as HTMLInputElement).addEventListener("change", () => queueUiPreferencesSave());
+($("screenPdfToggle") as HTMLInputElement).addEventListener("change", () => queueUiPreferencesSave());
 renderMicHoldOptions();
 ($("micHoldSelect") as HTMLSelectElement).addEventListener("change", () => {
   // The timer in force was the old duration: drop the hold and let the
@@ -11379,6 +11399,12 @@ interface RecordingOutputSignal {
    */
   phase?: string;
   sessionToken?: string;
+  /**
+   * A screen take's result as pages (./screen-annotations
+   * ``screenDocumentFromTranscript``): main pastes it as a PDF instead of
+   * ``pasteText``. Sent only with the final transcript publish.
+   */
+  document?: ScreenDocument;
 }
 
 function publishRecordingOutput(signal: RecordingOutputSignal): void {
@@ -11412,6 +11438,7 @@ function publishRecordingOutput(signal: RecordingOutputSignal): void {
       final: isPasteReady,
       kind: kind || "status",
       phase: signal.phase || "",
+      ...(isPasteReady && kind === "transcript" && signal.document ? { document: signal.document } : {}),
     });
   }
 
@@ -14326,13 +14353,13 @@ async function stopLive(
     const screenWordStartsMs = transcriptSource === "envelope"
       ? wordStartsFromSegments(liveFinalSlots.get(sessionUiToken)?.envelope?.segments || [])
       : [];
+    // One placement for the text digest and the PDF's pages alike.
+    const screenMarkOptions = (timed: boolean): AnnotateOptions => ({
+      wordStartsMs: timed ? screenWordStartsMs : undefined,
+      durationMs: recordedMs,
+    });
     const withScreenMarks = (text: string, timed: boolean): string => (
-      screenAnnotated
-        ? annotateTranscript(text, screenAnnotation, {
-          wordStartsMs: timed ? screenWordStartsMs : undefined,
-          durationMs: recordedMs,
-        })
-        : text
+      screenAnnotated ? annotateTranscript(text, screenAnnotation, screenMarkOptions(timed)) : text
     );
     if (screenAnnotated) {
       transcriptRaw = withScreenMarks(plainTranscriptRaw, true);
@@ -14400,12 +14427,23 @@ async function stopLive(
       pasteReadyText = transcriptForPaste
         ? withScreenMarks(transcriptForPaste, transcriptForPaste === plainTranscriptRaw)
         : transcriptRaw;
+      // Screen take with the PDF setting on: the same cut as the text,
+      // one page per screenshot, for main to lay out and paste as a file
+      // (desktop/screen-pdf.js); the text stays the fallback.
+      const screenDocument = screenAnnotated && screenAnnotation.sections.length > 0 && readScreenPdfEnabled()
+        ? screenDocumentFromTranscript(
+          transcriptForPaste || plainTranscriptRaw,
+          screenAnnotation,
+          screenMarkOptions(!transcriptForPaste || transcriptForPaste === plainTranscriptRaw),
+        )
+        : undefined;
       publishRecordingOutput({
         recordingId,
         pasteText: pasteReadyText,
         domText: transcriptRaw,
         kind: "transcript",
         sessionToken: sessionUiToken,
+        ...(screenDocument ? { document: screenDocument } : {}),
       });
     }
     setStatusScoped(sessionUiToken, "Done");

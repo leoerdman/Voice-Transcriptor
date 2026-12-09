@@ -60,13 +60,15 @@ function decidePostStopAdmission(task, isAlreadyEnqueued) {
  *   onSignal?: (signal: object, verdict: object) => void,
  * }} options ``onSignal`` sees every handled signal with its verdict
  *   (the caller's trace and "Upscaling" status).
- * @returns {Promise<{transcript: string, bestKnownText: string, terminalStatus: string}>}
+ * @returns {Promise<{transcript: string, document: object|null, bestKnownText: string, terminalStatus: string}>}
  *   ``transcript`` is non-empty only for a FINAL; with neither it nor
  *   ``terminalStatus`` the deadline expired, and ``bestKnownText`` is the
- *   recovery's best text.
+ *   recovery's best text. ``document``: the final's screen-mode PDF
+ *   document (./screen-pdf), when the renderer sent one.
  */
 async function awaitRecordingTranscript({ slot, recordingId, deadlineAt, now = Date.now, onSignal = () => { } }) {
   let transcript = "";
+  let document = null;
   let bestKnownText = "";
   let terminalStatus = "";
   let handledSeq = 0;
@@ -79,6 +81,7 @@ async function awaitRecordingTranscript({ slot, recordingId, deadlineAt, now = D
       onSignal(signal, verdict);
       if (verdict.outcome === SIGNAL_OUTCOME.FINAL) {
         transcript = verdict.text;
+        document = signal.document || null;
         terminalStatus = "";
         break;
       }
@@ -98,7 +101,7 @@ async function awaitRecordingTranscript({ slot, recordingId, deadlineAt, now = D
       timeoutMs: Math.max(1, deadlineAt - now()),
     });
   }
-  return { transcript, bestKnownText, terminalStatus };
+  return { transcript, document, bestKnownText, terminalStatus };
 }
 
 module.exports = { POST_STOP_ADMISSION, decidePostStopAdmission, awaitRecordingTranscript };

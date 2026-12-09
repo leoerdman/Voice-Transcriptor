@@ -177,6 +177,8 @@ contextBridge.exposeInMainWorld("transcriptor", {
         final: p.final,
         kind: p.kind,
         phase: p.phase,
+        // Screen mode's PDF document (./screen-pdf validates it).
+        ...(p.document ? { document: p.document } : {}),
       });
       return true;
     } catch {

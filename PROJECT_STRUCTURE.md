@@ -112,7 +112,7 @@ frontend/
     ├── live-source.ts                # live-source composition SSOT: committed + interim → preview text and draft autosave (pure)
     ├── live-pane.ts                  # Live Preview pane display contract: preview on/off, status line (pure)
     ├── live-envelope.ts              # the `final` stop-envelope wire type: one reader, matches backend/live_envelope.py
-    ├── screen-annotations.ts         # screen-mode marks: manifest → bracketed marks placed in the transcript by their moment in speech (pure)
+    ├── screen-annotations.ts         # screen-mode marks: manifest → bracketed marks placed in the transcript by their moment in speech, and the same cut as PDF pages (pure)
     ├── take-collection.ts            # which History collection a live take is filed under, on every path (live socket, save, draft, recovery) (pure)
     ├── take-recovery.ts              # a crashed take put back at the next launch: crash draft + promoted audio/screenshots → one entry with live text and screen marks (pure)
     ├── transcription-catalog.ts      # transcription catalog + selection SSOT for every model picker (pure)
@@ -199,6 +199,7 @@ desktop/
 ├── screen-session-start.js         # what main does once screenMode.start() has answered: keep, already ended, or a voice take (pure, node --test)
 ├── screen-mode-warnings.js         # the one copy table for screen-mode warnings, keyed by the controller's kinds (pure, node --test)
 ├── screen-surfaces.js              # a screen take's capsule, palette and frames are shown together, once, never a subset (pure, node --test)
+├── screen-pdf.js                  # a screen take's result as a PDF: document check, page HTML, hidden-window build into the take's folder
 ├── capsule-preload.js              # the recording capsule's preload bridge to main (stop, screenshot, geometry) — replaces the document.title channel
 ├── ipc-contract.test.js            # main.js/preload.js IPC channel-name contract test (node --test)
 ├── window-liveness.electron.test.js # real-Electron probe: a crashed page (forcefullyCrashRenderer) with its backend down loads again and paints; negative control without the owner (macOS)

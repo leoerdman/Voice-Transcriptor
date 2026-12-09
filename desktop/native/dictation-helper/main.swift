@@ -26,7 +26,11 @@
 //           {"cmd":"clipboard-prepare","id":n}       snapshot the clipboard now
 //                                                    (the recording's start)
 //           {"cmd":"paste","id":n,"text":"..","pid":n,"verify":bool,
-//            "releaseDeadlineMs":n,"pollMs":n,"settleMs":n,"gapMs":n}
+//            "releaseDeadlineMs":n,"pollMs":n,"settleMs":n,"gapMs":n,
+//            "file":"/abs/path"}                     optional: paste this file
+//                                                    (Finder's Copy form) instead
+//                                                    of the text; never verified
+//                                                    (a field shows no file text)
 //           {"cmd":"clipboard-restore","id":n,"changeCount":n}
 //           {"cmd":"clipboard-keep","id":n}          a failed paste: keep the transcript
 //           {"cmd":"hotkeys","id":n,"chords":[{"chord":"record","keyCode":n,"mods":["cmd","alt","ctrl","shift"]}]}
@@ -119,7 +123,10 @@ func handlePaste(_ obj: [String: Any], id: Int) {
   let text = obj["text"] as? String ?? ""
   if text.isEmpty { return finish("empty-text") }
   let expectedPid = Int32(truncatingIfNeeded: intField(obj, "pid", 0))
-  let verify = (obj["verify"] as? Bool) ?? false
+  let file = (obj["file"] as? String).flatMap { $0.hasPrefix("/") ? URL(fileURLWithPath: $0) : nil }
+  if obj["file"] != nil && file == nil { return finish("bad-file") }
+  if let file = file, !FileManager.default.isReadableFile(atPath: file.path) { return finish("file-missing") }
+  let verify = file == nil && ((obj["verify"] as? Bool) ?? false)
 
   guard Permissions.canPost else {
     answer["reverted"] = handOver()
@@ -139,7 +146,9 @@ func handlePaste(_ obj: [String: Any], id: Int) {
   answer["source"] = source.rawValue
   ms["snapshot"] = elapsedMs(step)
   step = DispatchTime.now().uptimeNanoseconds
-  guard let written = systemPasteboard.writeText(text) else {
+  let write: Int?
+  if let file = file { write = systemPasteboard.writeFile(file) } else { write = systemPasteboard.writeText(text) }
+  guard let written = write else {
     ledger.keep()
     return finish("clipboard-write-failed")
   }

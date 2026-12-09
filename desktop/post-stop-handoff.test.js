@@ -59,7 +59,7 @@ function rig() {
 test("a final published before the wait starts is the transcript, with no wait", async () => {
   const { slot, run, seen, waits } = rig();
   const s = publish(slot, { final: true, text: "  hello   world " });
-  assert.deepEqual(await run(), { transcript: "hello world", bestKnownText: "", terminalStatus: "" });
+  assert.deepEqual(await run(), { transcript: "hello world", document: null, bestKnownText: "", terminalStatus: "" });
   assert.deepEqual(seen, [[s.seq, SIGNAL_OUTCOME.FINAL, false]]);
   assert.equal(waits.length, 0);
 });
@@ -83,6 +83,7 @@ test("a provisional is never the transcript: the deadline hands it to the recove
   publish(slot, { text: "spoken but not paste-ready" });
   assert.deepEqual(await run(5_000), {
     transcript: "",
+    document: null,
     bestKnownText: "spoken but not paste-ready",
     terminalStatus: "",
   });
@@ -92,7 +93,21 @@ test("a provisional is never the transcript: the deadline hands it to the recove
 test("a terminal publish ends the wait with its status and nothing to paste", async () => {
   const { slot, run } = rig();
   publish(slot, { final: true, text: "", phase: "no-speech" });
-  assert.deepEqual(await run(), { transcript: "", bestKnownText: "", terminalStatus: NO_SPEECH_STATUS });
+  assert.deepEqual(await run(), { transcript: "", document: null, bestKnownText: "", terminalStatus: NO_SPEECH_STATUS });
+});
+
+test("a final screen transcript hands over its PDF document with its text", async () => {
+  const { slot, run } = rig();
+  const document = {
+    dir: "/rec/take.screens",
+    intro: "",
+    pages: [{ title: "Скрин 1", detail: "", image: "/rec/take.screens/shot-01.png", text: "раз" }],
+    after: "",
+  };
+  publish(slot, { final: true, text: "digest", document });
+  const result = await run();
+  assert.equal(result.transcript, "digest");
+  assert.deepEqual(result.document, document);
 });
 
 test("a dictation that reads like an error is still pasted — the text is never sniffed (DM-01)", async () => {
@@ -103,7 +118,7 @@ test("a dictation that reads like an error is still pasted — the text is never
 
 test("nothing published: the deadline expires with nothing", async () => {
   const { run, waits } = rig();
-  assert.deepEqual(await run(4_000), { transcript: "", bestKnownText: "", terminalStatus: "" });
+  assert.deepEqual(await run(4_000), { transcript: "", document: null, bestKnownText: "", terminalStatus: "" });
   assert.equal(waits.length, 1);
   assert.equal(waits[0].timeoutMs, 4_000);
 });

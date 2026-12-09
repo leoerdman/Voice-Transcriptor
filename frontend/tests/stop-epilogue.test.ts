@@ -69,7 +69,7 @@ const noProviderPlan: StopEpiloguePlan = {
 
 
 /** Inline marks with no header or sections — what these suites place. */
-const marksOnlyAnnotation = (marks: ScreenMark[]): ScreenAnnotation => ({ marks, header: "", sections: [] });
+const marksOnlyAnnotation = (marks: ScreenMark[]): ScreenAnnotation => ({ marks, header: "", sections: [], dir: "" });
 
 describe("attemptFinalSave — FL-02: every save failure is an outcome, not silence", () => {
   it("a successful save is 'saved'", async () => {

@@ -37,6 +37,8 @@
  */
 const RECORDING_SIGNAL_KINDS = Object.freeze(["transcript", "status", "error"]);
 
+const { validateScreenDocument } = require("./screen-pdf");
+
 /**
  * What the renderer is doing at this publish ("upscaling", "no-speech").
  * A lowercase token: it is compared, never displayed, so anything else is
@@ -84,7 +86,17 @@ function validateRecordingFinalPayload(raw) {
   if (!RECORDING_SIGNAL_KINDS.includes(raw.kind)) return null;
   const phase = raw.phase === undefined || raw.phase === "" ? "" : raw.phase;
   if (phase !== "" && (typeof phase !== "string" || !RECORDING_SIGNAL_PHASE.test(phase))) return null;
-  return { recordingId: raw.recordingId, text: raw.text, final: raw.final, kind: raw.kind, phase };
+  // Screen mode's PDF: optional, and only on a final transcript. A
+  // document that fails its own check drops the whole payload — the
+  // renderer and this side ship together, so a bad one is a bug, not
+  // something to paste around.
+  let document = null;
+  if (raw.document !== undefined && raw.document !== null) {
+    if (raw.final !== true || raw.kind !== "transcript") return null;
+    document = validateScreenDocument(raw.document);
+    if (!document) return null;
+  }
+  return { recordingId: raw.recordingId, text: raw.text, final: raw.final, kind: raw.kind, phase, document };
 }
 
 /**

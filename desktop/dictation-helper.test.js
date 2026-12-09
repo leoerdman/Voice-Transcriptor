@@ -152,6 +152,10 @@ test("the paste request waits for the keys only for the paste-last hotkey's plan
   assert.equal(held.fields.releaseDeadlineMs, 500);
   assert.equal(held.timeoutMs, 500 + NATIVE_PASTE.answerSlackMs);
   assert.equal(nativePasteRequest({ text: "hi", pid: -3 }).fields.pid, 0);
+  // Screen mode's PDF goes as a file; without one there is no `file` key at all.
+  assert.equal(nativePasteRequest({ text: "hi", file: "/rec/take.screens/take.pdf" }).fields.file, "/rec/take.screens/take.pdf");
+  assert.equal("file" in plain.fields, false);
+  assert.equal("file" in nativePasteRequest({ text: "hi", file: "" }).fields, false);
   // Hex's timings: 15 ms between the four events, 100 ms settle.
   assert.equal(NATIVE_PASTE.gapMs, 15);
   assert.equal(NATIVE_PASTE.settleMs, 100);

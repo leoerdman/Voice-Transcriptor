@@ -28,15 +28,47 @@ test("validator accepts the contract shape and drops unknown keys", () => {
       pasteNow: true,
       nested: { evil: 1 },
     }),
-    { recordingId: 7, text: "hello world", final: true, kind: "transcript", phase: "" },
+    { recordingId: 7, text: "hello world", final: true, kind: "transcript", phase: "", document: null },
   );
 });
 
 test("validator accepts a provisional payload and an empty text", () => {
   assert.deepEqual(
     validateRecordingFinalPayload({ recordingId: 1, text: "", final: false, kind: "status", phase: "no-speech" }),
-    { recordingId: 1, text: "", final: false, kind: "status", phase: "no-speech" },
+    { recordingId: 1, text: "", final: false, kind: "status", phase: "no-speech", document: null },
   );
+});
+
+// Screen mode's PDF rides with the final transcript (desktop/screen-pdf.js).
+const SCREEN_DOC = {
+  dir: "/rec/take.screens",
+  intro: "Диктовка с рисованием по экрану",
+  pages: [{ title: "Скрин 1 · 00:00–00:05", detail: "", image: "/rec/take.screens/shot-01-preview.jpg", text: "раз два" }],
+  after: "три",
+};
+const FINAL = { recordingId: 3, text: "digest", final: true, kind: "transcript" };
+
+test("validator keeps a final transcript's valid screen document", () => {
+  assert.deepEqual(validateRecordingFinalPayload({ ...FINAL, document: SCREEN_DOC }).document, SCREEN_DOC);
+});
+
+test("validator drops the whole payload for an invalid screen document", () => {
+  const outside = { ...SCREEN_DOC, pages: [{ ...SCREEN_DOC.pages[0], image: "/etc/shot.jpg" }] };
+  assert.equal(validateRecordingFinalPayload({ ...FINAL, document: outside }), null);
+  assert.equal(validateRecordingFinalPayload({ ...FINAL, document: "x" }), null);
+});
+
+test("validator refuses a screen document on anything but a final transcript", () => {
+  assert.equal(validateRecordingFinalPayload({ ...FINAL, final: false, document: SCREEN_DOC }), null);
+  assert.equal(validateRecordingFinalPayload({ ...FINAL, kind: "status", document: SCREEN_DOC }), null);
+});
+
+test("a payload without a screen document carries document: null, signal included", () => {
+  assert.equal(validateRecordingFinalPayload(FINAL).document, null);
+  assert.equal(validateRecordingFinalPayload({ ...FINAL, document: null }).document, null);
+  const slot = createRecordingFinalSlot();
+  assert.equal(slot.set(FINAL).document, null);
+  assert.deepEqual(slot.set({ ...FINAL, document: SCREEN_DOC }).document, SCREEN_DOC);
 });
 
 test("validator rejects a recordingId that is not a positive safe integer", () => {

@@ -243,6 +243,7 @@ const {
 // ./screen-mode-controller; the instance is `screenMode` below.
 const { SCREEN_MODE, isScreenSessionId, screenSessionId } = require("./screen-mode");
 const { createScreenModeController, SCREEN_MODE_LAYERS } = require("./screen-mode-controller");
+const { createScreenPdfRenderer } = require("./screen-pdf");
 // The persistent native helper: clipboard, frontmost app, native ⌘V
 // (desktop/native/dictation-helper/, OPTIMIZATION.md wave 2).
 const {
@@ -2775,8 +2776,22 @@ function retireScreenTake(id) {
 function startScreenTake(id, pressedAt, recordClicks) {
   screenTakeId = id;
   holdCapsuleForScreenTake();
-  return screenMode.start(id, { pressedAt, recordClicks });
+  const started = screenMode.start(id, { pressedAt, recordClicks });
+  // The PDF's window is made while the user dictates, once the take's own
+  // surfaces are up, so the take's end pays only for the layout.
+  void started.then((r) => { if (r && r.ok) screenPdf.warm(); }, () => { });
+  return started;
 }
+
+// A screen take's result as a PDF (./screen-pdf): the renderer sends the
+// document with its final text when Settings asks for PDF.
+const screenPdf = createScreenPdfRenderer({
+  BrowserWindow,
+  fs,
+  path,
+  tempDir: () => app.getPath("temp"),
+  log: appendMainLog,
+});
 
 const screenMode = createScreenModeController({
   BrowserWindow,
@@ -5699,7 +5714,13 @@ async function runPasteLadder(text, target = emptyCapturedPasteTarget(), options
   // runs exactly as it would without it.
   const native = await tryNativePaste(text, target, options, trace);
   if (native.result) return native.result;
-  options = { ...options, verification: native.verification };
+  if (options.attachment) {
+    // A file goes on the clipboard only through the native helper; the
+    // AppleScript ladder below pastes the text.
+    traceStep(trace, "attachment_as_text", {});
+    appendMainLog("[paste] the PDF needs the native helper; pasting the text");
+  }
+  options = { ...options, attachment: "", verification: native.verification };
   // The clipboard contract, in this order and in this one place (DM-02):
   // snapshot the user's clipboard, THEN put the transcript on it. Every
   // outcome below leaves the transcript there unless a verified paste
@@ -5746,11 +5767,13 @@ async function tryNativePaste(text, target, options, trace) {
     bundleId: effectiveTarget.bundleId || "",
     appName: effectiveTarget.appName || "",
   });
-  const verify = pasteVerificationPolicy.shouldAttemptVerification(verificationKey);
+  // A file shows no text in the field: nothing to verify.
+  const verify = !options.attachment && pasteVerificationPolicy.shouldAttemptVerification(verificationKey);
   const verification = { key: verificationKey, verify };
   traceStep(trace, "paste_verification_policy", { ...pasteVerificationPolicy.stateFor(verificationKey), verify });
   const request = nativePasteRequest({
     text,
+    file: options.attachment || "",
     // The helper refuses to post unless this app is in front; when it is
     // not (focus moved, activation needed), the ladder activates it.
     pid: Number(effectiveTarget.pid) || 0,
@@ -5785,7 +5808,10 @@ async function tryNativePaste(text, target, options, trace) {
     scheduleNativeClipboardRestore(outcome.changeCount, outcome.verified, "paste:clipboardRestore:native_paste");
     logPasteTrace("success", { method: "native_paste", reason: outcome.reason, verified: outcome.verified });
     traceEnd(trace, "success", { method: "native_paste", reason: outcome.reason, verified: outcome.verified });
-    return { result: { ok: true, reason: outcome.reason, method: "native_paste", verified: outcome.verified }, verification };
+    return {
+      result: { ok: true, reason: outcome.reason, method: "native_paste", verified: outcome.verified, attachment: !!options.attachment },
+      verification,
+    };
   }
   if (outcome.kind === "lost") {
     // ⌘V may be out: the transcript stays on the clipboard (the failure
@@ -6758,6 +6784,7 @@ async function processPostStopTask(task) {
   // auto-transcribe off) ends the recording with a status and no paste.
   const {
     transcript,
+    document: screenDocument,
     bestKnownText,
     terminalStatus: terminalWithoutPasteStatus,
   } = await awaitRecordingTranscript({
@@ -6793,6 +6820,14 @@ async function processPostStopTask(task) {
     });
     lastTranscriptText = transcript;
     saveLastTranscriptToDisk(transcript);
+    // Screen mode's PDF is laid out while the paste target is found; a
+    // build that fails pastes the text instead.
+    const screenPdfBuild = screenDocument
+      ? screenPdf.render(screenDocument).catch((e) => {
+        appendMainLog(`[screen-pdf] build failed, pasting the text: ${compactLogText(e?.message || e)}`);
+        return "";
+      })
+      : Promise.resolve("");
     // No clipboard write here: runPasteLadder snapshots the user's
     // clipboard and then writes the transcript, and leaves it there on
     // every failure (DM-02).
@@ -6827,8 +6862,10 @@ async function processPostStopTask(task) {
       }
     }
 
+    const attachment = await screenPdfBuild;
     const pasted = await tryPasteToFocusedField(transcript, effectiveTarget, {
       alreadyFront: destination.alreadyFront,
+      attachment,
     });
     traceStep(trace, "paste_result", {
       ok: !!pasted.ok,
@@ -6837,7 +6874,7 @@ async function processPostStopTask(task) {
       reason: compactLogText(pasted.reason || ""),
     });
     appendMainLog(
-      `[paste-auto] ${windowLogSummary(effectiveTarget)} ok=${pasted.ok} method=${pasted.method || "unknown"} verified=${pasted.verified ? "1" : "0"} reason="${pasted.reason || ""}" len=${transcript.length}`
+      `[paste-auto] ${windowLogSummary(effectiveTarget)} ok=${pasted.ok} method=${pasted.method || "unknown"} verified=${pasted.verified ? "1" : "0"} reason="${pasted.reason || ""}" len=${transcript.length} pdf=${pasted.attachment ? "1" : "0"}`
     );
     if (pasted.ok) {
       // Mark this recordingId as pasted BEFORE returning so any

@@ -11,6 +11,7 @@ import {
   parseScreenManifest,
   regionWords,
   screenAnnotationFromManifest,
+  screenDocumentFromTranscript,
   screenSessionDurationMs,
   speechFractionAt,
   wordStartsFromSegments,
@@ -21,7 +22,7 @@ import {
 const START = 1_700_000_000_000;
 
 /** Inline marks with no header or sections — what the placement suite places. */
-const marksOnly = (marks: ScreenMark[]): ScreenAnnotation => ({ marks, header: "", sections: [] });
+const marksOnly = (marks: ScreenMark[]): ScreenAnnotation => ({ marks, header: "", sections: [], dir: "" });
 const texts = (a: ScreenAnnotation): string[] => a.marks.map((m) => m.text);
 
 const manifest = parseScreenManifest({
@@ -230,6 +231,73 @@ describe("the transcript of a screen take, one section per screenshot", () => {
     expect(screenAnnotationFromManifest(m, START).sections[0].heading).toBe(
       "### Скрин 4 · 00:00–00:01 · shot-04-preview.jpg, shot-04-display2.png · без пометок",
     );
+  });
+});
+
+describe("the document of a screen take, one page per screenshot", () => {
+  it("cuts the transcript exactly as the text digest does: header, a page per shot, what came after", () => {
+    const doc = screenDocumentFromTranscript(SPOKEN, fixtureAnnotation, DURATION);
+    expect(doc).toEqual({
+      dir: DIR,
+      intro: HEADER,
+      pages: [
+        {
+          title: "Скрин 1 · 00:00–00:25",
+          detail: "Штрихи: 1 — 5–25% × 8–18%; 2 — 60–70% × 40–52%",
+          image: `${DIR}/shot-01-preview.jpg`,
+          text: "сейчас жёлтым [✏️1 жёлтый, вверху слева] обведу [/1] вот [✏️2 красный обвод, в центре] эту",
+        },
+        { title: "Скрин 2 · 00:25–00:40", detail: "", image: `${DIR}/shot-02-preview.jpg`, text: "шапку она съехала" },
+        {
+          title: "Скрин 3 · 00:40–01:00",
+          detail: "Штрихи: 1 — 40–70% × 85%",
+          image: `${DIR}/shot-03.png`,
+          text: "а [🖱 клик, справа] здесь [✏️1 линия, внизу по центру] всё нормально",
+        },
+      ],
+      after: "спасибо пока",
+    });
+  });
+
+  it("leaves the text digest byte-identical", () => {
+    screenDocumentFromTranscript(SPOKEN, fixtureAnnotation, DURATION);
+    expect(annotateTranscript(SPOKEN, fixtureAnnotation, DURATION)).toBe(EXPECTED);
+  });
+
+  it("with nothing said: the stop's reason follows the header in the intro, each page has its marks alone", () => {
+    const doc = screenDocumentFromTranscript("", fixtureAnnotation, { ...DURATION, silence: "[ Silence ]" });
+    expect(doc.intro).toBe(`${HEADER}\n\n[ Silence ]`);
+    expect(doc.pages[0].text).toBe("[✏️1 жёлтый, вверху слева]\n[✏️2 красный обвод, в центре]");
+    expect(doc.pages[1].text).toBe("");
+    expect(doc.after).toBe("");
+  });
+
+  it("the silence is ignored when words were said", () => {
+    const doc = screenDocumentFromTranscript(SPOKEN, fixtureAnnotation, { ...DURATION, silence: "[ Silence ]" });
+    expect(doc.intro).toBe(HEADER);
+  });
+
+  it("an unsaved shot has no image; a multi-display shot shows its preview", () => {
+    const m = parseScreenManifest({
+      version: 3,
+      dir: "/d",
+      events: [
+        { type: "shot", at: START + 1000, shot: 1, files: [], strokes: 0 },
+        { type: "shot", at: START + 2000, shot: 2, files: ["/d/shot-02-display1.png", "/d/shot-02-display2.png"], preview: "/d/shot-02-preview.jpg" },
+        { type: "shot", at: START + 3000, shot: 3, files: ["/d/shot-03-display1.png", "/d/shot-03-display2.png"] },
+      ],
+    })!;
+    const doc = screenDocumentFromTranscript("раз", screenAnnotationFromManifest(m, START), { durationMs: 4000 });
+    expect(doc.dir).toBe("/d");
+    expect(doc.pages.map((p) => p.image)).toEqual(["", "/d/shot-02-preview.jpg", "/d/shot-03-display1.png"]);
+    expect(doc.pages[0].title).toBe("Скрин 1 · 00:00–00:01");
+  });
+
+  it("a take with no screenshot: no pages, the words go after", () => {
+    const m = parseScreenManifest({ version: 3, dir: "/d", events: [{ type: "click", at: START + 5_000 }] })!;
+    const doc = screenDocumentFromTranscript("раз два три четыре", screenAnnotationFromManifest(m, START), { durationMs: 10_000 });
+    expect(doc.pages).toEqual([]);
+    expect(doc.after).toBe("раз два [🖱 клик] три четыре");
   });
 });
 
