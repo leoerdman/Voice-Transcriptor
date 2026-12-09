@@ -142,6 +142,7 @@ function createWorld({ displays, helperReady = true, failLoad = () => false, hit
     setContentProtection() { if (world.throwOn === "setContentProtection") throw new Error("refused"); }
     setAlwaysOnTop() { }
     setVisibleOnAllWorkspaces() { }
+    setOpacity(o) { this.opacity = o; }
     async loadURL(url) {
       await tick();
       const gate = loadGate(this);
@@ -770,6 +771,7 @@ test("every stdout line main.swift documents is understood by the controller", a
     // An answer nobody asked for (a request that already timed out) is
     // dropped; the request/answer pair itself is driven by the window tests.
     "front-window": { line: { t: "front-window", id: 999 }, seen: () => true },
+    "hands-free": { line: { t: "hands-free", on: false }, seen: () => true },
     error: { line: { t: "error", code: "tap-unavailable" }, seen: (w) => w.logs.some((l) => l.includes("helper error tap-unavailable")) },
   };
   assert.deepEqual(documented, Object.keys(samples).sort());
@@ -783,7 +785,7 @@ test("every stdout line main.swift documents is understood by the controller", a
   };
   try {
     await world.controller.start(ID, { recordClicks: true });
-    for (const kind of ["ready", "start", "move", "end", "tap", "hover", "click", "press", "tap-disabled", "front-window", "error"]) {
+    for (const kind of ["ready", "start", "move", "end", "tap", "hover", "click", "press", "tap-disabled", "front-window", "hands-free", "error"]) {
       world.say(samples[kind].line);
       assert.ok(samples[kind].seen(world), `line ${kind} had no effect`);
     }
@@ -791,6 +793,28 @@ test("every stdout line main.swift documents is understood by the controller", a
     const manifest = (await world.controller.finish({ id: ID })).manifest;
     assert.equal(manifest.events.filter((e) => e.type === "stroke").length, 1, "start/move/end drew one stroke");
     assert.equal(manifest.events.filter((e) => e.type === "click").length, 1, "click recorded a click");
+  } finally {
+    world.cleanup();
+  }
+});
+
+const { SCREEN_MODE: SCREEN_LOOK } = require("./screen-mode");
+
+test("held left Option (hands-free) fades the overlays and palette and clears a number's cross; letting go restores them", async () => {
+  const world = createWorld();
+  try {
+    assert.equal((await world.controller.start(ID)).ok, true);
+    await tick(5);
+    drawStroke(world, [[100, 100], [150, 100], [200, 100]]);
+    await tick(30);
+    const faded = () => [...world.overlays(), world.palette()].filter(Boolean).map((w) => w.opacity);
+    assert.ok(faded().every((o) => o === 1), "drawing mode starts opaque");
+    world.say({ t: "hands-free", on: true });
+    assert.ok(faded().every((o) => o === SCREEN_LOOK.handsFreeOpacity), "hands-free fades every surface");
+    assert.ok(world.logs.includes("[screen-mode] hands-free on"));
+    world.say({ t: "hands-free", on: false });
+    assert.ok(faded().every((o) => o === 1), "letting go restores them");
+    assert.ok(world.logs.includes("[screen-mode] hands-free off"));
   } finally {
     world.cleanup();
   }

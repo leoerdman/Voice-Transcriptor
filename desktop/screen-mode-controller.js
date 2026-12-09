@@ -554,6 +554,10 @@ function createScreenModeController(deps) {
   let offScreen = new Set();
   // The stroke whose number shows a cross on the overlays, or 0.
   let hoveredId = 0;
+  // Left Option is held (the helper's `hands-free`): presses go to the
+  // apps underneath, and the overlays and palette fade so the user sees
+  // what they are dragging.
+  let handsFree = false;
 
   function serialize(fn) {
     const next = chain.then(fn, fn);
@@ -637,6 +641,7 @@ function createScreenModeController(deps) {
       throw e;
     }
     entry.ready = true;
+    applyHandsFreeLook(w);
     if (presented) w.showInactive();
   }
 
@@ -827,6 +832,7 @@ function createScreenModeController(deps) {
       throw e;
     }
     palette = w;
+    applyHandsFreeLook(w);
     deps.watchWindow?.(w, {
       name: "screen-palette",
       restore: () => replacePalette(w),
@@ -963,8 +969,26 @@ function createScreenModeController(deps) {
    * change under a still pointer — no polling.
    */
   function onHover(x, y) {
+    if (handsFree) return;
     const badge = badgeUnder(x, y);
     setHovered(badge ? badge.id : 0);
+  }
+
+  // ── hands-free ────────────────────────────────────────────────────────
+  // The helper decides when left Option is held on its own (HandsFreeKey)
+  // and stops drawing there; this side only shows it.
+  function applyHandsFreeLook(w) {
+    if (!w || w.isDestroyed()) return;
+    try { w.setOpacity(handsFree ? SCREEN_MODE.handsFreeOpacity : 1); } catch { }
+  }
+
+  function setHandsFree(on) {
+    if (on === handsFree) return;
+    handsFree = on;
+    for (const entry of overlays.values()) applyHandsFreeLook(entry.win);
+    applyHandsFreeLook(palette);
+    if (on) setHovered(0);
+    log(`[screen-mode] hands-free ${on ? "on" : "off"}`);
   }
 
   /**
@@ -1166,6 +1190,10 @@ function createScreenModeController(deps) {
     }
     if (t === "front-window") {
       answerFrontWindow(msg);
+      return;
+    }
+    if (t === "hands-free") {
+      setHandsFree(msg.on === true);
       return;
     }
     if (t === "tap-disabled") {
@@ -1620,6 +1648,7 @@ function createScreenModeController(deps) {
     presented = false;
     offScreen = new Set();
     hoveredId = 0;
+    handsFree = false;
     if (announced) {
       announced = false;
       deps.onActiveChange(false);

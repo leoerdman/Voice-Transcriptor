@@ -51,6 +51,10 @@
 //           {"t":"front-window","id":n,"x":..,"y":..,"w":..,"h":..}  the answer to
 //                                                      that request; no x/y/w/h
 //                                                      when there is no front window
+//           {"t":"hands-free","on":true|false}         left Option held on its
+//                                                      own / let go or chorded
+//                                                      (HandsFreeKey.swift):
+//                                                      new presses go to the app
 //           {"t":"error","code":"tap-unavailable"}            then exit 2
 //
 // Output is written from a serial queue, never from the tap callback
@@ -72,6 +76,7 @@ let dragThreshold: Double = 5.0
 final class State {
   let lock = NSLock()
   var classifier = PressClassifier(dragThreshold: dragThreshold)
+  var handsFreeKey = HandsFreeKey()
   var heldDown: CGEvent? = nil
   var tap: CFMachPort? = nil
 }
@@ -133,12 +138,40 @@ func recoverFromTapDisable(reason: String) {
   }
 }
 
+// Hands-free: the keyboard half. Key events are only looked at — every one
+// passes on untouched, and nothing about them leaves the helper but the
+// on/off of the rule (HandsFreeKey.swift).
+let chordModifiers: CGEventFlags = [.maskCommand, .maskControl, .maskShift]
+
+func applyHandsFree(_ change: Bool?) {
+  guard let on = change else { return }
+  state.classifier.handsFree = on
+  emit(["t": "hands-free", "on": on])
+}
+
+func onKeyboard(_ type: CGEventType, _ event: CGEvent) {
+  state.lock.lock()
+  defer { state.lock.unlock() }
+  if type == .keyDown {
+    applyHandsFree(state.handsFreeKey.keyDown())
+    return
+  }
+  let flags = event.flags
+  let leftOption = flags.rawValue & HandsFreeKey.leftOptionDeviceMask != 0
+  let others = !flags.intersection(chordModifiers).isEmpty
+  applyHandsFree(state.handsFreeKey.flagsChanged(leftOption: leftOption, otherModifiers: others))
+}
+
 let callback: CGEventTapCallBack = { _, type, event, _ in
   if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
     recoverFromTapDisable(reason: type == .tapDisabledByTimeout ? "timeout" : "user-input")
     return Unmanaged.passUnretained(event)
   }
   if event.getIntegerValueField(.eventSourceUserData) == syntheticMarker {
+    return Unmanaged.passUnretained(event)
+  }
+  if type == .flagsChanged || type == .keyDown {
+    onKeyboard(type, event)
     return Unmanaged.passUnretained(event)
   }
   let kind: PressClassifier.Kind
@@ -212,7 +245,9 @@ let mask: CGEventMask =
   (1 << CGEventType.leftMouseDown.rawValue) |
   (1 << CGEventType.leftMouseDragged.rawValue) |
   (1 << CGEventType.leftMouseUp.rawValue) |
-  (1 << CGEventType.mouseMoved.rawValue)
+  (1 << CGEventType.mouseMoved.rawValue) |
+  (1 << CGEventType.flagsChanged.rawValue) |
+  (1 << CGEventType.keyDown.rawValue)
 
 guard let tap = CGEvent.tapCreate(
   tap: .cgSessionEventTap,

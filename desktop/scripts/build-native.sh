@@ -6,7 +6,7 @@
 #     through to the app underneath) from a press-and-drag (a stroke drawn
 #     on the overlay); lives only while screen mode is on. Source:
 #     desktop/native/screen-input/ (main.swift: the tap; PressClassifier.swift:
-#     the rule; FrontWindow.swift: the window a screenshot captures).
+#     the rule; HandsFreeKey.swift: held left Option; FrontWindow.swift: the window a screenshot captures).
 #   * `dictation-helper` — lives for the whole app session: clipboard
 #     snapshot/restore by change count, the native ⌘V paste and the
 #     hotkey tap (record, paste-last, screen mode) and the input devices'
@@ -55,6 +55,7 @@ xcrun swiftc -O \
   -target "${ARCH}-apple-macos12" \
   "$SHARED" \
   "$DESKTOP_DIR/native/screen-input/PressClassifier.swift" \
+  "$DESKTOP_DIR/native/screen-input/HandsFreeKey.swift" \
   "$DESKTOP_DIR/native/screen-input/FrontWindow.swift" \
   "$DESKTOP_DIR/native/screen-input/main.swift" \
   -o "$OUT_DIR/screen-input"

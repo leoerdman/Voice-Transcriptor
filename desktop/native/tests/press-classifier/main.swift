@@ -320,3 +320,114 @@ runInterrupted("an idle tap switched off abandons nothing", [], buttonDown: fals
   (.down, 10, 10, .hold),
   (.up, 10, 10, .replayClick),
 ])
+
+// ── hands-free (left Option held) ───────────────────────────────────────
+
+func runHandsFree(_ name: String, controls: [CGRect] = [], discs: [PressClassifier.Disc] = [],
+                  _ steps: [Step], outcome: PressClassifier.Outcome? = nil) {
+  var c = PressClassifier(dragThreshold: 5)
+  c.controls = controls
+  c.discs = discs
+  c.handsFree = true
+  play(name, &c, steps)
+  if let outcome = outcome, c.lastOutcome != outcome {
+    fail("\(name): expected outcome \(outcome), got \(String(describing: c.lastOutcome))")
+  }
+  print("ok \(name)")
+}
+
+runHandsFree("hands-free: a press and drag is the app's, not a stroke", [
+  (.down, 100, 100, .pass),
+  (.dragged, 200, 180, .pass),
+  (.moved, 210, 190, .pass),
+  (.up, 210, 190, .pass),
+], outcome: .passedThrough)
+
+runHandsFree("hands-free: a stroke's number is not a control", discs: [PressClassifier.Disc(center: CGPoint(x: 50, y: 50), radius: 12)], [
+  (.moved, 50, 50, .pass),
+  (.down, 50, 50, .pass),
+  (.up, 50, 50, .pass),
+], outcome: .passedThrough)
+
+runHandsFree("hands-free: the capsule and palette still tap", controls: [CGRect(x: 700, y: 900, width: 80, height: 30)], [
+  (.down, 720, 915, .hold),
+  (.up, 720, 915, .tap(at: CGPoint(x: 720, y: 915))),
+])
+
+runHandsFree("hands-free: a drag with no press seen passes", [
+  (.dragged, 300, 300, .pass),
+  (.up, 300, 300, .pass),
+])
+
+do {
+  let name = "hands-free: a press begun before it keeps drawing, the next press passes"
+  var c = PressClassifier(dragThreshold: 5)
+  play(name, &c, [(.down, 100, 100, .hold), (.dragged, 140, 100, .strokeStart(from: CGPoint(x: 100, y: 100)))])
+  c.handsFree = true
+  play(name, &c, [(.dragged, 160, 100, .strokeMove), (.up, 160, 100, .strokeEnd), (.down, 10, 10, .pass)])
+  print("ok \(name)")
+}
+
+do {
+  let name = "hands-free: a press made hands-free stays the app's after Option is let go"
+  var c = PressClassifier(dragThreshold: 5)
+  c.handsFree = true
+  play(name, &c, [(.down, 100, 100, .pass)])
+  c.handsFree = false
+  play(name, &c, [(.dragged, 200, 100, .pass), (.up, 200, 100, .pass), (.down, 10, 10, .hold)])
+  print("ok \(name)")
+}
+
+do {
+  let name = "hands-free: a hover on a number is cleared once"
+  var c = PressClassifier(dragThreshold: 5)
+  c.discs = [PressClassifier.Disc(center: CGPoint(x: 50, y: 50), radius: 12)]
+  play(name, &c, [(.moved, 50, 50, .hover)])
+  c.handsFree = true
+  play(name, &c, [(.moved, 51, 50, .hover), (.moved, 52, 50, .pass)])
+  print("ok \(name)")
+}
+
+// HandsFreeKey: left Option alone turns it on; a chord spoils the hold.
+func expectKey(_ name: String, _ got: Bool?, _ want: Bool?) {
+  if got != want { fail("\(name): expected \(String(describing: want)), got \(String(describing: got))") }
+}
+
+do {
+  let name = "left Option alone turns hands-free on and its release off"
+  var k = HandsFreeKey()
+  expectKey(name, k.flagsChanged(leftOption: true, otherModifiers: false), true)
+  expectKey(name, k.flagsChanged(leftOption: true, otherModifiers: false), nil)
+  expectKey(name, k.flagsChanged(leftOption: false, otherModifiers: false), false)
+  print("ok \(name)")
+}
+
+do {
+  let name = "a key pressed while Option is held spoils the hold until it is pressed again"
+  var k = HandsFreeKey()
+  expectKey(name, k.flagsChanged(leftOption: true, otherModifiers: false), true)
+  expectKey(name, k.keyDown(), false)
+  expectKey(name, k.keyDown(), nil)
+  expectKey(name, k.flagsChanged(leftOption: false, otherModifiers: false), nil)
+  expectKey(name, k.flagsChanged(leftOption: true, otherModifiers: false), true)
+  print("ok \(name)")
+}
+
+do {
+  let name = "Option with Command, Control or Shift is a chord, never hands-free"
+  var k = HandsFreeKey()
+  expectKey(name, k.flagsChanged(leftOption: true, otherModifiers: true), nil)
+  expectKey(name, k.flagsChanged(leftOption: true, otherModifiers: false), nil)
+  var j = HandsFreeKey()
+  expectKey(name, j.flagsChanged(leftOption: true, otherModifiers: false), true)
+  expectKey(name, j.flagsChanged(leftOption: true, otherModifiers: true), false)
+  print("ok \(name)")
+}
+
+do {
+  let name = "keys typed without left Option change nothing"
+  var k = HandsFreeKey()
+  expectKey(name, k.keyDown(), nil)
+  expectKey(name, k.flagsChanged(leftOption: false, otherModifiers: true), nil)
+  print("ok \(name)")
+}

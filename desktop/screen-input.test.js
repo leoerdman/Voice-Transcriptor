@@ -31,6 +31,7 @@ const native = path.join(__dirname, "native");
 const classifierSource = path.join(native, "screen-input", "PressClassifier.swift");
 const helperSource = path.join(native, "screen-input", "main.swift");
 const frontWindowSource = path.join(native, "screen-input", "FrontWindow.swift");
+const handsFreeSource = path.join(native, "screen-input", "HandsFreeKey.swift");
 const sharedSource = path.join(native, "shared", "LineProtocol.swift");
 
 // Every case the Swift suite must run, by name. A case that disappears or
@@ -63,9 +64,20 @@ const CASES = [
   "a held press still down passes through to its release",
   "a press on a control cut by the tap taps nothing",
   "an idle tap switched off abandons nothing",
+  "hands-free: a press and drag is the app's, not a stroke",
+  "hands-free: a stroke's number is not a control",
+  "hands-free: the capsule and palette still tap",
+  "hands-free: a drag with no press seen passes",
+  "hands-free: a press begun before it keeps drawing, the next press passes",
+  "hands-free: a press made hands-free stays the app's after Option is let go",
+  "hands-free: a hover on a number is cleared once",
+  "left Option alone turns hands-free on and its release off",
+  "a key pressed while Option is held spoils the hold until it is pressed again",
+  "Option with Command, Control or Shift is a chord, never hands-free",
+  "keys typed without left Option change nothing",
 ];
 
-test("PressClassifier: clicks pass, drags draw, double-tap-drag draws, controls and strokes' numbers tap in-process, a number reports hover, a switched-off tap abandons its press", { skip }, () => {
+test("PressClassifier: clicks pass, drags draw, double-tap-drag draws, controls and strokes' numbers tap in-process, a number reports hover, a switched-off tap abandons its press, held left Option hands presses to the app", { skip }, () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "screen-input-test-"));
   const bin = path.join(dir, "press-classifier-tests");
   const build = spawnSync(
@@ -74,6 +86,7 @@ test("PressClassifier: clicks pass, drags draw, double-tap-drag draws, controls 
       "swiftc",
       "-o", bin,
       classifierSource,
+      handsFreeSource,
       // The suite's entry point: Swift allows top-level code only in a
       // file named main.swift when several files are compiled together.
       path.join(native, "tests", "press-classifier", "main.swift"),
@@ -113,6 +126,6 @@ test("FrontWindow: the shot's window is the frontmost ordinary window that is no
 });
 
 test("the helper (event tap + protocol) compiles with the rule it ships", { skip }, () => {
-  const check = spawnSync("xcrun", ["swiftc", "-typecheck", sharedSource, classifierSource, frontWindowSource, helperSource], { encoding: "utf8" });
+  const check = spawnSync("xcrun", ["swiftc", "-typecheck", sharedSource, classifierSource, handsFreeSource, frontWindowSource, helperSource], { encoding: "utf8" });
   assert.equal(check.status, 0, check.stderr);
 });

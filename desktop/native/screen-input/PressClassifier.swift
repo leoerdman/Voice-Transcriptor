@@ -69,6 +69,14 @@
 // for, and the next press starts from a clean state instead of inheriting
 // a phase whose events went past the tap.
 //
+// Hands-free (the user holds left Option, HandsFreeKey.swift): drawing
+// steps aside. A press that starts while it is on is the app's from its
+// press to its release — passed untouched, even if Option is let go
+// mid-drag, so the user can drag a window or an object underneath. The
+// strokes' numbers stop being controls (a press on one reaches the app
+// below it) and report no hover; the capsule and palette stay controls.
+// A press already in progress when it turns on finishes as it began.
+//
 // Compiled into the helper (main.swift) and, on its own, into the test
 // binary desktop/screen-input.test.js builds.
 
@@ -114,7 +122,8 @@ struct PressClassifier {
   /// What the last finished press was, for the helper's one log line.
   /// `handedOver`: a press the tap was switched off in the middle of,
   /// replayed to the app and passed through to its release.
-  enum Outcome: String { case click, stroke, tap, controlDrag, orphanStroke, handedOver }
+  /// `passedThrough`: a press made while hands-free, the app's throughout.
+  enum Outcome: String { case click, stroke, tap, controlDrag, orphanStroke, handedOver, passedThrough }
 
   /// What `interrupt` found in progress when the tap was switched off.
   enum Abandoned: Equatable {
@@ -144,11 +153,13 @@ struct PressClassifier {
   let dragThreshold: Double
   var controls: [CGRect] = []
   var discs: [Disc] = []
+  /// Left Option is held (HandsFreeKey): new presses are the app's.
+  var handsFree = false
   /// The last hover reported was on a disc: the next motion off every
   /// disc is reported once, so the shell takes the cross away.
   private var hovering = false
 
-  private enum Phase { case idle, held, drawing, onControl, orphanDrawing, handedOver }
+  private enum Phase { case idle, held, drawing, onControl, orphanDrawing, handedOver, passedThrough }
   private var phase: Phase = .idle
   private var downPoint = CGPoint.zero
   private var downStamp: UInt64 = 0
@@ -182,7 +193,7 @@ struct PressClassifier {
   }
 
   private func onControl(_ p: CGPoint) -> Bool {
-    controls.contains(where: { $0.contains(p) }) || discs.contains(where: { $0.contains(p) })
+    controls.contains(where: { $0.contains(p) }) || (!handsFree && discs.contains(where: { $0.contains(p) }))
   }
 
   /// Whether the pointer at `p` is reported as hover: it is on a disc, or
@@ -191,7 +202,7 @@ struct PressClassifier {
   /// pointer. During a press nothing is reported.
   mutating func hover(at p: CGPoint) -> Bool {
     guard phase == .idle else { return false }
-    let over = discs.contains(where: { $0.contains(p) })
+    let over = !handsFree && discs.contains(where: { $0.contains(p) })
     defer { hovering = over }
     return over || hovering
   }
@@ -211,7 +222,7 @@ struct PressClassifier {
     phase = .idle
     controlMoved = false
     switch was {
-    case .idle, .handedOver:
+    case .idle, .handedOver, .passedThrough:
       return .none
     case .drawing, .orphanDrawing:
       return .stroke(at: lastPoint)
@@ -232,7 +243,7 @@ struct PressClassifier {
       switch phase {
       case .held, .drawing, .onControl: kind = .dragged
       case .idle: return hover(at: p) ? .hover : .pass
-      case .orphanDrawing, .handedOver: return .pass
+      case .orphanDrawing, .handedOver, .passedThrough: return .pass
       }
     }
     if kind != .dragged, stamp != 0, replayed.contains(stamp) {
@@ -251,7 +262,15 @@ struct PressClassifier {
       drags = 0
       controlMoved = false
       lastOutcome = nil
-      phase = onControl(p) ? .onControl : .held
+      if onControl(p) {
+        phase = .onControl
+        return .hold
+      }
+      if handsFree {
+        phase = .passedThrough
+        return .pass
+      }
+      phase = .held
       return .hold
     case .dragged:
       drags += 1
@@ -265,9 +284,11 @@ struct PressClassifier {
         return .strokeStart(from: downPoint)
       case .drawing, .orphanDrawing:
         return .strokeMove
-      case .handedOver:
+      case .handedOver, .passedThrough:
         return .pass
       case .idle:
+        // Hands-free: a drag whose press went past the tap is the app's.
+        if handsFree { return .pass }
         phase = .orphanDrawing
         return .strokeStart(from: p)
       }
@@ -293,6 +314,9 @@ struct PressClassifier {
         return .strokeEndPassingUp
       case .handedOver:
         lastOutcome = .handedOver
+        return .pass
+      case .passedThrough:
+        lastOutcome = .passedThrough
         return .pass
       case .idle:
         // A release that ends no press (another app posting mouse-ups, a

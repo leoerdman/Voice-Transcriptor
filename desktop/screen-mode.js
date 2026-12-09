@@ -54,6 +54,10 @@ const SCREEN_MODE = Object.freeze({
   // The helper is handed it with every request, so a tiny window on top is
   // passed over there by the same number.
   minWindowSide: 40,
+  // Hands-free (left Option held, native/screen-input/HandsFreeKey.swift):
+  // how much of the overlays and the palette stays visible while the
+  // mouse belongs to the apps underneath (user, 2026-12-10).
+  handsFreeOpacity: 0.25,
   // The agent's cheap copies. The preview stays inside the size an image
   // is read at without being scaled again (long side and pixel count);
   // a stroke's close-up is its box plus a margin, from the image with the
