@@ -234,7 +234,8 @@ function overlayHtml() {
   // Points are relative to this display; (ox, oy) is the corner of the
   // area being painted (0, 0 on the screen, the captured area's corner in
   // an image) and \`scale\` its pixels per point. The path is laid once
-  // and stroked twice: its contrasting edge, then the line itself.
+  // and stroked: its dark edge first where the colour has one (white
+  // only), then the line itself.
   function drawStroke(c, s, scale, ox, oy) {
     if (!s.points.length) return;
     const X = (p) => (p[0] - ox) * scale;
@@ -247,10 +248,12 @@ function overlayHtml() {
     const p0 = s.points[0];
     const last = s.points[s.points.length - 1];
     if (s.tool !== "rect" && s.points.length === 1) {
-      c.arc(X(p0), Y(p0), (LINE / 2 + CASING.width) * scale, 0, Math.PI * 2);
-      c.fillStyle = casing;
-      c.fill();
-      c.beginPath();
+      if (casing) {
+        c.arc(X(p0), Y(p0), (LINE / 2 + CASING.width) * scale, 0, Math.PI * 2);
+        c.fillStyle = casing;
+        c.fill();
+        c.beginPath();
+      }
       c.arc(X(p0), Y(p0), LINE * scale / 2, 0, Math.PI * 2);
       c.fillStyle = s.color;
       c.fill();
@@ -270,16 +273,18 @@ function overlayHtml() {
       }
       c.lineTo(X(last), Y(last));
     }
-    c.lineWidth = (LINE + 2 * CASING.width) * scale;
-    c.strokeStyle = casing;
-    c.stroke();
+    if (casing) {
+      c.lineWidth = (LINE + 2 * CASING.width) * scale;
+      c.strokeStyle = casing;
+      c.stroke();
+    }
     c.lineWidth = LINE * scale;
     c.strokeStyle = s.color;
     c.stroke();
     c.restore();
   }
   // A pen stroke's dashed frame, in the picture only (SCREEN_MODE.penFrame):
-  // its box plus a pad, in its colour over the same contrasting edge.
+  // its box plus a pad, in its colour over the same edge as its line.
   function drawPenFrame(c, s, scale, ox, oy) {
     if (s.tool === "rect" || s.points.length < 2) return;
     let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
@@ -295,9 +300,12 @@ function overlayHtml() {
     c.beginPath();
     c.rect((x0 - pad - ox) * scale, (y0 - pad - oy) * scale, (x1 - x0 + 2 * pad) * scale, (y1 - y0 + 2 * pad) * scale);
     c.setLineDash(PEN_FRAME.dash.map((d) => d * scale));
-    c.lineWidth = (PEN_FRAME.width + 2 * CASING.width) * scale;
-    c.strokeStyle = lineCasingColor(s.color, CASING);
-    c.stroke();
+    const casing = lineCasingColor(s.color, CASING);
+    if (casing) {
+      c.lineWidth = (PEN_FRAME.width + 2 * CASING.width) * scale;
+      c.strokeStyle = casing;
+      c.stroke();
+    }
     c.lineWidth = PEN_FRAME.width * scale;
     c.strokeStyle = s.color;
     c.stroke();

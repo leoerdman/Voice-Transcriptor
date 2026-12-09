@@ -66,7 +66,7 @@ Inferred for our pictures (arithmetic, not measured on Claude yet):
 | **Shot heading names where it was taken**: `### Скрин 2 · 01:28–01:35 · Safari — Alerts · shot-02-preview.jpg`; a display shot says `весь экран (впереди …)`. From `kCGWindowOwnerName` / `kCGWindowName` (manifest v4 `app` / `title`). | The orchestrator asked for the page/section. The window title usually carries the page name. A URL would need AppleScript and an Automation prompt per browser — not taken. |
 | **Summary in the header** (date, screenshots, strokes, clicks, apps) and **flags** on a heading: `без пометок` (nothing drawn), `ничего не сказано` (nothing said in its span). | Deterministic checks that nothing was lost: the orchestrator can count tasks against strokes and see a shot that has marks but no words (or the reverse) without an LLM on our side. |
 | **Disc radius 14, 16 pt bold black digit** (owner's call on the digit), thin double edge (light inside, dark outside). In a screenshot the disc grows so its digit is ≥ 14 px font (≈ 10 px glyph) in the preview. | Legibility after Claude's downscale; the edge keeps the disc apart from any background. On the screen it keeps its size (hit-test unchanged). |
-| **Contrasting edge under every line** (dark under light colours, light under dark; `lineCasingColor`). Width stays 2.5 (owner's call). | Contrast is what VP-Bench says decides visibility; yellow and white now read on light UIs. |
+| **A dark edge under a white line only** (`lineCasingColor`, `SCREEN_MODE.casing.under`); no edge on any other colour. Width stays 2.5 (owner's call). 1.6.45 shipped an edge under every line (dark under light colours, light under dark); the owner's decision 2026-12-10, after the first live dictation, kept it only around white (1.6.46). | The light edge around red and yellow got in the way of reading the marks. White is the one palette colour that vanishes on a light page; the large discs stay as they are (owner: they read well). The gap from a disc to its line keeps room for the edge on every colour, so a number sits at the same place whatever the colour. |
 | **Dashed frame around a pen stroke**, in the picture only. Its frame is the stroke's `%` in the digest. | Boxes are understood far better than scribbles. On the screen a box growing under the pen would hide what is being pointed at. |
 | **The PDF shows the same stroke lines** (from the same source as the text) and draws the disc like the picture. | One source of truth; the PDF had lost the frames. |
 
@@ -107,6 +107,9 @@ that once).
 - A/B sizes: give the same screenshot with discs 10 / 14 / 18 pt to Claude
   (preview size) and ask it to list the numbers and what each encloses;
   count misreads. Same for lines with and without the edge on a white page.
+- After 1.6.46 (edge only under white): yellow on a white page and red or
+  blue on a dark one still read in the preview without an edge; a white
+  line reads on a light page with its dark edge.
 - Ask the orchestrator to split a 10-shot take into tasks from the text
   alone; compare the task count with the stroke count in the summary.
 - Whether the window title is enough to name the page, or the owner wants

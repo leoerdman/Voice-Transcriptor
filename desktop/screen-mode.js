@@ -47,11 +47,13 @@ const SCREEN_MODE = Object.freeze({
   tools: Object.freeze(["rect", "pen"]),
   // 1.5 times thinner than the first 4 (user, 2026-11-21).
   strokeWidth: 2.5,
-  // A contrasting edge under every line, `width` DIP each side: dark under
-  // a light colour, light under a dark one (`lineCasingColor`), so the
-  // pair reads on any background — a yellow or white line on a light page
-  // was lost (docs/research/screen-annotation-for-agents.md).
-  casing: Object.freeze({ width: 1.25, dark: "rgba(0,0,0,0.6)", light: "rgba(255,255,255,0.9)", lumaThreshold: 0.5 }),
+  // A dark edge, `width` DIP each side, under a white line only
+  // (`lineCasingColor`): white is the one palette colour lost on a light
+  // page. 1.6.45 edged every colour; on the first live dictation the light
+  // edge around red and yellow got in the way of reading, so the owner kept
+  // it only around white (2026-12-10,
+  // docs/research/screen-annotation-for-agents.md).
+  casing: Object.freeze({ width: 1.25, color: "rgba(0,0,0,0.6)", under: Object.freeze(["#ffffff"]) }),
   // The number in a circle of the stroke's colour (DIP); the digit is
   // always black — every palette colour is bright (user, 2026-11-21).
   // Radius 14 and 16 pt bold (1.6.45, from 10 and 12): an image is read
@@ -398,22 +400,23 @@ function numberBadgeCenter(tool, points, view, radius, gap) {
 
 /**
  * The space between a number's circle and the centre of the line it sits
- * beside: the badge's gap plus half the line's width, so the circle clears
- * the painted line. One value for the overlay page and the hit-test.
+ * beside: the badge's gap plus half the line's width and the widest edge a
+ * line can have, so the circle clears the painted line whatever its colour.
+ * One value for every colour on purpose: a number sits at the same place
+ * beside a red line as beside a white one, and the overlay page and the
+ * hit-test share it; a line without an edge leaves the circle only
+ * `casing.width` (1.25 DIP) further out.
  */
 const BADGE_LINE_GAP = SCREEN_MODE.badge.gap + SCREEN_MODE.badge.outline + SCREEN_MODE.strokeWidth / 2 + SCREEN_MODE.casing.width;
 
 /**
- * The edge drawn under a line of `hex` (`#rrggbb`): dark under a light
- * colour, light under a dark one — whatever the background, either the
- * line or its edge stands out from it. Self-contained: embedded verbatim
- * in the overlay page.
+ * The edge drawn under a line of `hex`: `casing.color` for a colour listed
+ * in `casing.under` (white), null — no edge at all — for every other one.
+ * Self-contained: embedded verbatim in the overlay page.
  */
 function lineCasingColor(hex, casing) {
-  const v = /^#[0-9a-f]{6}$/i.test(String(hex)) ? String(hex) : "#808080";
-  const ch = (i) => parseInt(v.slice(i, i + 2), 16) / 255;
-  const luma = 0.299 * ch(1) + 0.587 * ch(3) + 0.114 * ch(5);
-  return luma > casing.lumaThreshold ? casing.dark : casing.light;
+  const v = String(hex).toLowerCase();
+  return casing.under.some((c) => c.toLowerCase() === v) ? casing.color : null;
 }
 
 /**

@@ -29,6 +29,8 @@ function recordingContext2d() {
   }
   // The number beside a stroke: its text, where, and in what colour.
   ctx.fillText = (text, x, y) => { calls.push(["fillText", String(text), x, y, ctx.fillStyle]); };
+  // A stroked path: in what colour and how wide.
+  ctx.stroke = () => { calls.push(["stroke", ctx.strokeStyle, ctx.lineWidth]); };
   return ctx;
 }
 
@@ -860,6 +862,34 @@ test("Screen Recording that is not granted yet is warned about at start", async 
     assert.deepEqual(world.warnings, ["screen-recording"]);
   } finally {
     world.cleanup();
+  }
+});
+
+test("a white line is painted over a dark edge; a line of any other colour has no edge", async () => {
+  const { SCREEN_MODE } = require("./screen-mode");
+  const white = "#ffffff";
+  const edged = (file) => painted(file).calls.filter((c) => c[0] === "stroke" && c[1] === SCREEN_MODE.casing.color);
+  for (const color of SCREEN_MODE.colors) {
+    const world = createWorld({ hit: () => ({ closest: (sel) => (sel === ".dot" ? { dataset: { c: color } } : null) }) });
+    try {
+      await world.controller.start(ID);
+      const b = world.palette().getBounds();
+      world.say({ t: "tap", x: b.x + b.width / 2, y: b.y + b.height / 2 });
+      await tick(5);
+      drawStroke(world, [[100, 100], [200, 100]]);
+      const shot = await world.controller.takeShot("hotkey");
+      const lines = painted(shot.files[0]).calls.filter((c) => c[0] === "stroke" && c[1] === color);
+      assert.ok(lines.length > 0, `${color} line painted`);
+      if (color === white) {
+        // The edge: the line's width plus the casing on each side, at 2x.
+        assert.deepEqual(edged(shot.files[0]).map((c) => c[2]), [(SCREEN_MODE.strokeWidth + 2 * SCREEN_MODE.casing.width) * 2], "white: one dark edge");
+      } else {
+        assert.deepEqual(edged(shot.files[0]), [], `${color}: no edge`);
+      }
+      await world.controller.finish({ id: ID });
+    } finally {
+      world.cleanup();
+    }
   }
 });
 

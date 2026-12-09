@@ -428,13 +428,15 @@ test("near the edge of the view a rectangle's number takes the next place around
   assert.ok(d.x - r >= 0 && d.y - r >= 0 && d.x + r <= 30 && d.y + r <= 30);
 });
 
-test("a line's edge is dark under a light colour and light under a dark one, by one embeddable rule", () => {
+test("only a white line gets a dark edge, every other colour none, by one embeddable rule", () => {
   const { casing, colors } = SCREEN_MODE;
-  assert.equal(lineCasingColor("#ffcc00", casing), casing.dark, "yellow");
-  assert.equal(lineCasingColor("#ffffff", casing), casing.dark, "white");
-  assert.equal(lineCasingColor("#0a84ff", casing), casing.light, "blue");
-  assert.equal(lineCasingColor("#ff3b30", casing), casing.light, "red");
-  assert.equal(lineCasingColor("not a colour", casing), casing.dark, "no colour reads as mid grey: a dark edge");
+  assert.equal(lineCasingColor("#ffffff", casing), casing.color, "white");
+  assert.equal(lineCasingColor("#FFFFFF", casing), casing.color, "white, any case");
+  assert.match(casing.color, /^rgba\(0,0,0,/, "the edge is black");
+  for (const hex of colors.filter((c) => c !== "#ffffff")) assert.equal(lineCasingColor(hex, casing), null, hex);
+  assert.equal(lineCasingColor("not a colour", casing), null, "no colour: no edge");
+  // Every edged colour is one the palette offers.
+  for (const hex of casing.under) assert.ok(colors.includes(hex), hex);
   // eslint-disable-next-line no-new-func
   const copy = new Function(`return (${lineCasingColor.toString()})`)();
   for (const hex of colors) assert.equal(copy(hex, casing), lineCasingColor(hex, casing), hex);
@@ -463,7 +465,7 @@ test("a stroke's live number is the rule's circle inside its display, and a poin
   assert.equal(
     BADGE_LINE_GAP,
     SCREEN_MODE.badge.gap + ring + SCREEN_MODE.strokeWidth / 2 + SCREEN_MODE.casing.width,
-    "clear of the painted line and its edge",
+    "clear of the painted line and the widest edge any colour has",
   );
   // Placed with its outer ring in view, the disc's centre as far from the line as before.
   assert.deepEqual({ x: badge.x, y: badge.y }, numberBadgeCenter("rect", rect.points, DISPLAY_1, r + ring, BADGE_LINE_GAP - ring));
