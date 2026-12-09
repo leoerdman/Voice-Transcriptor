@@ -891,19 +891,21 @@ describe("screen mode's record-clicks setting", () => {
 
 /**
  * Screen mode's "result as PDF" setting (2026-12-10): one stored value
- * (preferences.ui.screen_pdf, on unless explicitly false), read when a
+ * (preferences.ui.screen_pdf, off unless explicitly true — text is the
+ * default, owner 2026-12-10), read when a
  * screen take's final transcript is published; the pages ride with that
  * one final publish only (desktop/screen-pdf.js lays them out).
  */
 describe("screen mode's result-as-PDF setting", () => {
-  it("is a Settings toggle beside the screen-mode hotkeys, hidden with them, on by default", () => {
-    expect(html).toMatch(/id="screenPdfField" hidden>[\s\S]*?id="screenPdfToggle" checked \/>/);
+  it("is a Settings toggle beside the screen-mode hotkeys, hidden with them, off by default", () => {
+    expect(html).toMatch(/id="screenPdfField" hidden>[\s\S]*?id="screenPdfToggle" \/>/);
+    expect(html).not.toMatch(/id="screenPdfToggle"[^>]*checked/);
     expect(mainTsx).toContain('["shortcutScreenField", "shortcutScreenShotField", "screenClicksField", "screenPdfField"]');
   });
 
-  it("is saved with the preferences and loads on unless explicitly off", () => {
+  it("is saved with the preferences and loads off unless explicitly on", () => {
     expect(mainTsxSlice("function collectUiPreferences(", "\n}\n")).toContain("screen_pdf: readScreenPdfEnabled(),");
-    expect(mainTsx).toContain('($("screenPdfToggle") as HTMLInputElement).checked = ui.screen_pdf !== false;');
+    expect(mainTsx).toContain('($("screenPdfToggle") as HTMLInputElement).checked = ui.screen_pdf === true;');
     expect(mainTsx).toContain('($("screenPdfToggle") as HTMLInputElement).addEventListener("change", () => queueUiPreferencesSave());');
   });
 

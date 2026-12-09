@@ -7514,7 +7514,9 @@ async function loadCfg(): Promise<void> {
     const autoStopDbEl = $("autoStopSilenceDb") as HTMLInputElement;
     autoStopEnabledEl.checked = ui.auto_stop_silence_enabled === true;
     ($("screenClicksToggle") as HTMLInputElement).checked = ui.screen_clicks === true;
-    ($("screenPdfToggle") as HTMLInputElement).checked = ui.screen_pdf !== false;
+    // Off unless explicitly on: a screen take is pasted as text by default
+    // (owner, 2026-12-10); the PDF is opt-in.
+    ($("screenPdfToggle") as HTMLInputElement).checked = ui.screen_pdf === true;
     ($("bluetoothBuiltinMicToggle") as HTMLInputElement).checked = ui.bluetooth_builtin_mic === true;
     setMicHoldSetting(ui.mic_hold);
     autoStopSecondsEl.value = String(clampAutoStopSeconds(Number(ui.auto_stop_silence_seconds)));

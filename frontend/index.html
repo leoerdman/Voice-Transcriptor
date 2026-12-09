@@ -889,14 +889,18 @@
                   mode (a ring on the screenshot, a mark in the text)</span><input type="checkbox"
                   id="screenClicksToggle" /></label>
               <!--
-                A screen take's result is pasted as a PDF (one page per
-                screenshot: the picture, then what was said up to it) instead
-                of the text digest; the text stays the fallback and what
-                paste-last gives. On by default (user, 2026-12-10); written to
-                preferences.ui.screen_pdf. Hidden with the rows above.
+                A screen take's result is pasted as text by default (owner,
+                2026-12-10): one text an agent reads whole, no pictures needed.
+                The PDF (one page per screenshot: the picture, then its strokes
+                and what was said up to it) is opt-in; the text stays the
+                fallback and what paste-last gives. A stored ``true`` from
+                1.6.43-1.6.44, when the PDF was the default, is reset by the
+                config v4 migration (backend/config.py `_migrate_v3_to_v4`).
+                Written to preferences.ui.screen_pdf. Hidden with the rows above.
               -->
               <label class="toggle-inline settings-toggle" id="screenPdfField" hidden><span>Paste a screen take as a PDF
-                  with its screenshots (otherwise as text)</span><input type="checkbox" id="screenPdfToggle" checked /></label>
+                  with its screenshots (off: as text, which agents read best)</span><input type="checkbox"
+                  id="screenPdfToggle" /></label>
               <div class="btn-row">
                 <button class="btn btn-ghost" id="resetShortcutsBtn" type="button">Reset to Default</button>
               </div>
