@@ -24,7 +24,7 @@ const tick = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms));
 function recordingContext2d() {
   const calls = [];
   const ctx = { calls };
-  for (const name of ["save", "restore", "beginPath", "moveTo", "lineTo", "quadraticCurveTo", "arc", "fill", "stroke", "clearRect", "setTransform", "drawImage", "closePath"]) {
+  for (const name of ["save", "restore", "beginPath", "moveTo", "lineTo", "quadraticCurveTo", "arc", "fill", "stroke", "clearRect", "setTransform", "drawImage", "closePath", "rect", "setLineDash"]) {
     ctx[name] = (...args) => { calls.push([name, ...args.filter((a) => typeof a === "number")]); };
   }
   // The number beside a stroke: its text, where, and in what colour.
@@ -195,7 +195,9 @@ function createWorld({ displays, helperReady = true, failLoad = () => false, hit
           try { cmd = JSON.parse(s); } catch { }
           if (cmd && cmd.cmd === "front-window" && !world.frontWindowSilent) {
             const w = world.frontWindow;
-            const answer = w ? { t: "front-window", id: cmd.id, x: w.x, y: w.y, w: w.width, h: w.height } : { t: "front-window", id: cmd.id };
+            const answer = w
+              ? { t: "front-window", id: cmd.id, x: w.x, y: w.y, w: w.width, h: w.height, ...(w.app ? { app: w.app } : {}), ...(w.title ? { title: w.title } : {}) }
+              : { t: "front-window", id: cmd.id };
             setImmediate(() => child.stdout.emit("data", `${JSON.stringify(answer)}\n`));
           }
           if (cmd && cmd.cmd === "capture") {
@@ -1005,9 +1007,20 @@ test("every take starts with the rectangle; a tap on the pen switches the next s
     assert.ok(world.palette().webContents.scripts.some((js) => js.includes('__selectTool("pen")')), "the pen is shown selected");
     assert.ok(world.logs.includes("[screen-mode] tool pen"));
     drawStroke(world, [[400, 400], [450, 420], [500, 400]]);
-    await world.controller.takeShot("hotkey");
+    // On the screen the pen stroke has no frame: nothing dashed is drawn live.
+    await tick(30);
+    const live = world.overlays()[0].page.screenCanvas.ctx.calls;
+    assert.equal(live.some((c) => c[0] === "setLineDash" || c[0] === "rect"), false, "no frame on the screen");
+    const shot = await world.controller.takeShot("hotkey");
     const strokes = (await world.controller.finish({ id: ID })).manifest.events.filter((e) => e.type === "stroke");
     assert.deepEqual(strokes.map((e) => [e.n, e.tool, e.shape]), [[1, "rect", "rect"], [2, "pen", "curve"]]);
+    // In the picture the pen stroke (and only it) is framed: its box plus
+    // the pad, at 2x — the edge first, then its colour, both dashed.
+    const { SCREEN_MODE } = require("./screen-mode");
+    const pad = SCREEN_MODE.penFrame.pad;
+    const frames = painted(shot.files[0]).calls.filter((c) => c[0] === "rect");
+    assert.deepEqual(frames, [["rect", (400 - pad) * 2, (400 - pad) * 2, (100 + 2 * pad) * 2, (20 + 2 * pad) * 2]]);
+    assert.ok(painted(shot.files[0]).calls.some((c) => c[0] === "setLineDash"));
   } finally {
     world.cleanup();
   }
@@ -1083,13 +1096,13 @@ test("each stroke shows its number live; after a shot the next one is 1 again", 
 
 test("a shot is the front window when every stroke touches it: placed, numbered and copied from the window", async () => {
   const world = createWorld();
-  world.frontWindow = { x: 100, y: 50, width: 600, height: 400 };
+  world.frontWindow = { x: 100, y: 50, width: 600, height: 400, app: "Safari", title: "Alerts — Example" };
   try {
     await world.controller.start(ID);
     drawStroke(world, [[250, 150], [400, 250]]); // inside the window
     drawStroke(world, [[600, 300], [900, 700]]); // runs past its corner
     const shot = await world.controller.takeShot("capsule");
-    assert.deepEqual(world.captures.map((c) => c.bounds), [world.frontWindow], "only the window is captured");
+    assert.deepEqual(world.captures.map((c) => c.bounds), [{ x: 100, y: 50, width: 600, height: 400 }], "only the window is captured");
     // The helper is asked with Transcriptor's own windows excluded and the
     // shared minimum size (one number for both sides).
     const { SCREEN_MODE } = require("./screen-mode");
@@ -1101,6 +1114,10 @@ test("a shot is the front window when every stroke touches it: placed, numbered 
     const shotEvent = manifest.events.find((e) => e.type === "shot");
     const strokes = manifest.events.filter((e) => e.type === "stroke");
     assert.equal(shotEvent.area, "window");
+    // The heading's "where": the app and window the helper named.
+    assert.deepEqual([shotEvent.app, shotEvent.title], ["Safari", "Alerts — Example"]);
+    assert.ok(world.logs.some((l) => / app=1 title=1$/.test(l)), "the log says a name was there, never the name");
+    assert.equal(world.logs.some((l) => l.includes("Alerts")), false);
     assert.deepEqual(shotEvent.files, shot.files);
     // Places are percent of the window, the second stroke cut at its edge.
     assert.deepEqual(strokes[0].box, { x: 25, y: 25, w: 25, h: 25 });
@@ -1453,5 +1470,38 @@ test("a stroke's number shows on the display it was drawn on only", async () => 
     assert.ok(Math.hypot(arc[1] + 1000 - disc[0], arc[2] - disc[1]) < 1e-9, "where the helper hit-tests it");
   } finally {
     world.cleanup();
+  }
+});
+
+// ── the number's size in the picture (1.6.45) ──────────────────────────
+test("a number stays readable in the preview: drawn bigger in a picture the preview reduces a lot", async () => {
+  const { SCREEN_MODE, fitWithin } = require("./screen-mode");
+  const big = { id: 1, bounds: { x: 0, y: 0, width: 2560, height: 1440 }, workArea: { x: 0, y: 25, width: 2560, height: 1415 } };
+  const world = createWorld({ displays: [big] });
+  try {
+    await world.controller.start(ID);
+    drawStroke(world, [[300, 300], [600, 500]]);
+    const shot = await world.controller.takeShot("hotkey");
+    const image = painted(shot.files[0]);
+    assert.deepEqual([image.w, image.h], [5120, 2880]);
+    const read = fitWithin(image.w, image.h, SCREEN_MODE.preview.maxSide, SCREEN_MODE.preview.maxPixels).width / image.w;
+    const discs = image.calls.filter((c) => c[0] === "arc" && c[3] > 2 * SCREEN_MODE.badge.radius);
+    assert.equal(discs.length > 0, true, "the disc is bigger than on the screen");
+    // The disc (the arc before its two rings) at that size reads in the preview.
+    const grow = discs[0][3] / (2 * SCREEN_MODE.badge.radius);
+    assert.ok(Math.abs(SCREEN_MODE.badge.fontSize * grow * 2 * read - SCREEN_MODE.badge.minPreviewFontPx) < 1e-6);
+  } finally {
+    world.cleanup();
+  }
+  // A window on a laptop display is read near its own size: drawn as on the screen.
+  const small = createWorld();
+  try {
+    await small.controller.start(ID);
+    drawStroke(small, [[100, 100], [300, 300]]);
+    const shot = await small.controller.takeShot("hotkey");
+    const radii = painted(shot.files[0]).calls.filter((c) => c[0] === "arc").map((c) => c[3]);
+    assert.ok(radii.includes(2 * SCREEN_MODE.badge.radius));
+  } finally {
+    small.cleanup();
   }
 });

@@ -77,6 +77,8 @@ const {
   endStroke,
   extendStroke,
   fitWithin,
+  frontName,
+  lineCasingColor,
   liveBadges,
   numberBadgeCenter,
   pendingClicks,
@@ -208,12 +210,18 @@ function overlayHtml() {
   const BADGE_R = ${badge.radius};
   const BADGE_DIGIT = ${JSON.stringify(badge.digitColor)};
   const BADGE_GAP = ${BADGE_LINE_GAP};
+  const BADGE = ${JSON.stringify(badge)};
   const BADGE_FONT = (scale) => ${JSON.stringify(`${badge.fontWeight} `)} + (${badge.fontSize} * scale) + ${JSON.stringify(`px ${badge.fontFamily}`)};
+  const CASING = ${JSON.stringify(SCREEN_MODE.casing)};
+  const PEN_FRAME = ${JSON.stringify(SCREEN_MODE.penFrame)};
+  const PREVIEW = ${JSON.stringify(SCREEN_MODE.preview)};
   const CLICK = ${JSON.stringify(SCREEN_MODE.clickMark)};
-  // One rule for where a number goes and how big a copy is, shared with
-  // desktop/screen-mode.js (embedded from there, not retyped).
+  // One rule for where a number goes, how big a copy is and what edge a
+  // line gets, shared with desktop/screen-mode.js (embedded from there,
+  // not retyped).
   const numberBadgeCenter = ${numberBadgeCenter.toString()};
   const fitWithin = ${fitWithin.toString()};
+  const lineCasingColor = ${lineCasingColor.toString()};
   let origin = { x: 0, y: 0 };
   const strokes = new Map();
   function resize() {
@@ -225,64 +233,108 @@ function overlayHtml() {
   }
   // Points are relative to this display; (ox, oy) is the corner of the
   // area being painted (0, 0 on the screen, the captured area's corner in
-  // an image) and \`scale\` its pixels per point.
+  // an image) and \`scale\` its pixels per point. The path is laid once
+  // and stroked twice: its contrasting edge, then the line itself.
   function drawStroke(c, s, scale, ox, oy) {
     if (!s.points.length) return;
     const X = (p) => (p[0] - ox) * scale;
     const Y = (p) => (p[1] - oy) * scale;
+    const casing = lineCasingColor(s.color, CASING);
     c.save();
-    c.strokeStyle = s.color;
-    c.fillStyle = s.color;
-    c.lineWidth = LINE * scale;
     c.lineCap = "round";
     c.lineJoin = "round";
     c.beginPath();
     const p0 = s.points[0];
     const last = s.points[s.points.length - 1];
+    if (s.tool !== "rect" && s.points.length === 1) {
+      c.arc(X(p0), Y(p0), (LINE / 2 + CASING.width) * scale, 0, Math.PI * 2);
+      c.fillStyle = casing;
+      c.fill();
+      c.beginPath();
+      c.arc(X(p0), Y(p0), LINE * scale / 2, 0, Math.PI * 2);
+      c.fillStyle = s.color;
+      c.fill();
+      c.restore();
+      return;
+    }
+    c.moveTo(X(p0), Y(p0));
     if (s.tool === "rect") {
-      c.moveTo(X(p0), Y(p0));
       c.lineTo(X(last), Y(p0));
       c.lineTo(X(last), Y(last));
       c.lineTo(X(p0), Y(last));
       c.closePath();
-      c.stroke();
-    } else if (s.points.length === 1) {
-      c.moveTo(X(p0), Y(p0));
-      c.arc(X(p0), Y(p0), LINE * scale / 2, 0, Math.PI * 2);
-      c.fill();
     } else {
-      c.moveTo(X(p0), Y(p0));
       for (let i = 1; i < s.points.length - 1; i += 1) {
         const a = s.points[i], b = s.points[i + 1];
         c.quadraticCurveTo(X(a), Y(a), X([(a[0] + b[0]) / 2, (a[1] + b[1]) / 2]), Y([(a[0] + b[0]) / 2, (a[1] + b[1]) / 2]));
       }
       c.lineTo(X(last), Y(last));
-      c.stroke();
     }
+    c.lineWidth = (LINE + 2 * CASING.width) * scale;
+    c.strokeStyle = casing;
+    c.stroke();
+    c.lineWidth = LINE * scale;
+    c.strokeStyle = s.color;
+    c.stroke();
+    c.restore();
+  }
+  // A pen stroke's dashed frame, in the picture only (SCREEN_MODE.penFrame):
+  // its box plus a pad, in its colour over the same contrasting edge.
+  function drawPenFrame(c, s, scale, ox, oy) {
+    if (s.tool === "rect" || s.points.length < 2) return;
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (const p of s.points) {
+      if (p[0] < x0) x0 = p[0];
+      if (p[1] < y0) y0 = p[1];
+      if (p[0] > x1) x1 = p[0];
+      if (p[1] > y1) y1 = p[1];
+    }
+    if (Math.max(x1 - x0, y1 - y0) <= PEN_FRAME.minSide) return;
+    const pad = PEN_FRAME.pad;
+    c.save();
+    c.beginPath();
+    c.rect((x0 - pad - ox) * scale, (y0 - pad - oy) * scale, (x1 - x0 + 2 * pad) * scale, (y1 - y0 + 2 * pad) * scale);
+    c.setLineDash(PEN_FRAME.dash.map((d) => d * scale));
+    c.lineWidth = (PEN_FRAME.width + 2 * CASING.width) * scale;
+    c.strokeStyle = lineCasingColor(s.color, CASING);
+    c.stroke();
+    c.lineWidth = PEN_FRAME.width * scale;
+    c.strokeStyle = s.color;
+    c.stroke();
     c.restore();
   }
   // The stroke's number in a circle of its colour, placed inside \`view\`
-  // (display points) by the shared rule; \`crossed\`: a cross in place of
-  // the digit — the pointer is on it, and a tap deletes the stroke.
-  function drawBadge(c, s, scale, view, ox, oy, crossed) {
+  // (display points) by the shared rule, with a thin double edge — light
+  // inside, dark outside; \`crossed\`: a cross in place of the digit — the
+  // pointer is on it, and a tap deletes the stroke. \`grow\` (>= 1, images
+  // only) enlarges the disc and its digit, never the gap to the line.
+  function drawBadge(c, s, scale, view, ox, oy, crossed, grow = 1) {
     if (!s.points.length || !s.n) return;
-    const at = numberBadgeCenter(s.tool, s.points, view, BADGE_R, BADGE_GAP);
+    const r = BADGE_R * grow;
+    const at = numberBadgeCenter(s.tool, s.points, view, r + BADGE.outline, BADGE_GAP - BADGE.outline);
     const x = (at.x - ox) * scale;
     const y = (at.y - oy) * scale;
+    const ring = BADGE.outline * scale;
     c.save();
     c.beginPath();
-    c.arc(x, y, BADGE_R * scale, 0, Math.PI * 2);
+    c.arc(x, y, r * scale, 0, Math.PI * 2);
     c.fillStyle = s.color;
     c.fill();
-    c.lineWidth = scale;
-    c.strokeStyle = "rgba(0,0,0,0.35)";
+    c.beginPath();
+    c.arc(x, y, r * scale - ring / 2, 0, Math.PI * 2);
+    c.lineWidth = ring;
+    c.strokeStyle = BADGE.innerRingColor;
+    c.stroke();
+    c.beginPath();
+    c.arc(x, y, r * scale + ring / 2, 0, Math.PI * 2);
+    c.strokeStyle = BADGE.outerRingColor;
     c.stroke();
     c.fillStyle = BADGE_DIGIT;
-    c.font = BADGE_FONT(scale);
+    c.font = BADGE_FONT(scale * grow);
     c.textAlign = "center";
     c.textBaseline = "middle";
     // "middle" centres the em box; digits sit half a point below it.
-    c.fillText(crossed ? "\\u00d7" : String(s.n), x, y + 0.5 * scale);
+    c.fillText(crossed ? "\\u00d7" : String(s.n), x, y + 0.5 * scale * grow);
     c.restore();
   }
   // A click's ring, no number: a dark ring inside a light halo (p in
@@ -417,8 +469,13 @@ function overlayHtml() {
       const c = out.getContext("2d");
       c.drawImage(img, 0, 0);
       const painted = ids.map((id) => detached.get(id) || strokes.get(id)).filter(Boolean);
+      // The image is read at its preview's size: a disc whose digit would
+      // fall under BADGE.minPreviewFontPx there is drawn bigger.
+      const read = fitWithin(out.width, out.height, PREVIEW.maxSide, PREVIEW.maxPixels);
+      const grow = Math.max(1, BADGE.minPreviewFontPx / (BADGE.fontSize * scale * (read.width / out.width)));
       for (const s of painted) drawStroke(c, s, scale, region.x, region.y);
-      for (const s of painted) drawBadge(c, s, scale, region, region.x, region.y);
+      for (const s of painted) drawPenFrame(c, s, scale, region.x, region.y);
+      for (const s of painted) drawBadge(c, s, scale, region, region.x, region.y, false, grow);
       const clicks = opts.clicks || [];
       for (const p of clicks) drawClick(c, p, scale, region.x, region.y);
       const drawn = painted.length > 0 || clicks.length > 0;
@@ -1285,8 +1342,9 @@ function createScreenModeController(deps) {
 
   // ── the front window ──────────────────────────────────────────────────
   // Asked of the helper (FrontWindow.swift: the frontmost ordinary window
-  // not owned by Transcriptor) when a shot begins. A helper that does not
-  // answer in time means "no front window": the shot is the display.
+  // not owned by Transcriptor, with its app and title) when a shot begins.
+  // A helper that does not answer in time means "no front window": the
+  // shot is the display, and names no app.
   async function queryFrontWindow() {
     const msg = await askHelper(
       { cmd: "front-window", exclude: [process.pid], minSide: SCREEN_MODE.minWindowSide },
@@ -1295,7 +1353,7 @@ function createScreenModeController(deps) {
     if (!msg) return null;
     const [x, y, width, height] = [msg.x, msg.y, msg.w, msg.h].map(Number);
     const found = [x, y, width, height].every(Number.isFinite) && width > 0 && height > 0;
-    return found ? { x, y, width, height } : null;
+    return found ? { x, y, width, height, app: frontName(msg.app), title: frontName(msg.title) } : null;
   }
 
   // ── capture ───────────────────────────────────────────────────────────
@@ -1581,13 +1639,19 @@ function createScreenModeController(deps) {
     // Every click pending when the capture began is this shot's; it is
     // placed in the captured area that holds it, if any.
     const clicks = Object.fromEntries(clicksPending.map((c) => [c.id, regionHolding(capturedRegions, c.x, c.y)]));
-    const shot = recordShot(session, { at, files, strokeIds: taken, reason, area, preview, regions, crops, clicks });
+    const shot = recordShot(session, {
+      at, files, strokeIds: taken, reason, area, preview, regions, crops, clicks,
+      app: frontWindow ? frontWindow.app : "",
+      title: frontWindow ? frontWindow.title : "",
+    });
     // The screen is clean: what is still on it is numbered from 1 again.
     for (const s of unshotStrokes(session)) queueOp(["n", s.id, s.n]);
     writeEvents();
     log(
       `[screen-mode] shot ${shot.index} reason=${reason} area=${area} files=${files.length} ` +
-      `strokes=${shot.strokeIds.length} clicks=${clicksPending.length} preview=${preview ? 1 : 0} closeups=${Object.keys(crops).length}`,
+      `strokes=${shot.strokeIds.length} clicks=${clicksPending.length} preview=${preview ? 1 : 0} closeups=${Object.keys(crops).length} ` +
+      // Whether the heading can say where it was taken (never the names: a title is the user's).
+      `app=${shot.app ? 1 : 0} title=${shot.title ? 1 : 0}`,
     );
     return { index: shot.index, files };
   }

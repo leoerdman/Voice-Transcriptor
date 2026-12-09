@@ -111,6 +111,8 @@ class ContractTests(unittest.TestCase):
             {k: v for k, v in shot.items() if k not in ("files", "preview")},
             {k: v for k, v in of_type(src_events, "shot").items() if k not in ("files", "preview")},
         )
+        # Manifest v4's front app and window name survive the move.
+        self.assertEqual((shot["app"], shot["title"]), ("Safari", "Alerts — Example"))
         # Manifest v3's click (no image path) passes through as written.
         self.assertEqual(of_type(out["events"], "click"), of_type(src_events, "click"))
         self.assertEqual([e["type"] for e in out["events"]], [e["type"] for e in src_events])

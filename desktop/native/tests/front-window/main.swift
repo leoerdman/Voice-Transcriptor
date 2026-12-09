@@ -14,12 +14,12 @@ let ours = 100
 let app = 200
 let other = 300
 
-func w(_ pid: Int, layer: Int = 0, alpha: Double = 1, _ x: Double, _ y: Double, _ width: Double, _ height: Double) -> ListedWindow {
-  ListedWindow(pid: pid, layer: layer, alpha: alpha, bounds: CGRect(x: x, y: y, width: width, height: height))
+func w(_ pid: Int, layer: Int = 0, alpha: Double = 1, _ x: Double, _ y: Double, _ width: Double, _ height: Double, owner: String = "", title: String = "") -> ListedWindow {
+  ListedWindow(pid: pid, layer: layer, alpha: alpha, bounds: CGRect(x: x, y: y, width: width, height: height), owner: owner, title: title)
 }
 
 func check(_ name: String, _ windows: [ListedWindow], _ expected: CGRect?) {
-  let got = pickFrontWindow(windows, excluding: [ours], minSide: 40)
+  let got = pickFrontWindow(windows, excluding: [ours], minSide: 40)?.bounds
   if got != expected { fail("\(name): expected \(String(describing: expected)), got \(String(describing: got))") }
   print("ok \(name)")
 }
@@ -56,3 +56,16 @@ check("an invisible or tiny window is passed over", [
 check("no window at all is no front window", [
   w(ours, layer: 1000, 0, 0, 1728, 1117),
 ], nil)
+
+do {
+  let name = "the front window comes with its app and title"
+  let got = pickFrontWindow([
+    w(ours, layer: 1000, 0, 0, 1728, 1117, owner: "Transcriptor"),
+    w(app, 100, 80, 1000, 700, owner: "Safari", title: "Alerts"),
+    w(other, 0, 0, 1728, 1117, owner: "Finder"),
+  ], excluding: [ours], minSide: 40)
+  if got?.owner != "Safari" || got?.title != "Alerts" {
+    fail("\(name): got \(String(describing: got?.owner)) / \(String(describing: got?.title))")
+  }
+  print("ok \(name)")
+}

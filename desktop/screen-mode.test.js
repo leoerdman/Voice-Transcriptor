@@ -18,6 +18,8 @@ const {
   endStroke,
   extendStroke,
   fitWithin,
+  frontName,
+  lineCasingColor,
   isScreenSessionId,
   liveBadge,
   liveBadges,
@@ -66,8 +68,8 @@ function drawLine(session, from, to, at, displayBounds = DISPLAY_1) {
 }
 
 // A shot of everything pending when it began — what the controller does.
-function shoot(session, { at, files = [], reason = "capsule" }) {
-  return recordShot(session, { at, files, reason, strokeIds: pendingStrokes(session).map((s) => s.id) });
+function shoot(session, { at, files = [], reason = "capsule", app, title }) {
+  return recordShot(session, { at, files, reason, strokeIds: pendingStrokes(session).map((s) => s.id), app, title });
 }
 
 test("session ids sort chronologically and are recognised", () => {
@@ -142,13 +144,27 @@ test("the manifest lists strokes and shots in time order with their shot number"
   const m = screenSessionManifest(s);
   assert.equal(m.id, "screen-1");
   assert.equal(m.dir, "/d");
-  assert.equal(m.version, 3);
+  assert.equal(m.version, 4);
   assert.deepEqual(m.events.map((e) => [e.type, e.at, e.shot]), [["stroke", 1000, 1], ["shot", 2000, 1]]);
   assert.deepEqual([m.events[0].xPct, m.events[0].yPct], [10, 0]);
   // A rectangle dragged flat (200 × 0) is a line.
   assert.deepEqual([m.events[0].n, m.events[0].tool, m.events[0].shape], [1, "rect", "line"]);
   assert.equal(m.events[1].area, "display");
   assert.deepEqual(m.events[1].files, ["/d/shot-01.png"]);
+  assert.equal("app" in m.events[1] || "title" in m.events[1], false, "no front window named, no app or title");
+});
+
+test("a shot names the app and window in front, on one bounded line", () => {
+  const s = createScreenSession({ id: "screen-1", dir: "/d", startedAt: 500 });
+  const long = `Alerts —\n ${"x".repeat(300)}`;
+  shoot(s, { at: 2000, files: ["/d/shot-01.png"], app: "  Safari ", title: long });
+  const shot = screenSessionManifest(s).events.find((e) => e.type === "shot");
+  assert.equal(shot.app, "Safari");
+  assert.ok(shot.title.startsWith("Alerts — xxx"));
+  assert.equal(shot.title.length, 120);
+  assert.ok(shot.title.endsWith("…"));
+  assert.equal(frontName(42), "");
+  assert.equal(frontName(" a\tb "), "a b");
 });
 
 test("screenshot file names carry the display only when several were captured", () => {
@@ -181,7 +197,7 @@ test("the file names the transcript's header states are this side's names (contr
   assert.equal(cropFileName(7, 3), form(contract.fileNameForms.crop, "07", 3));
 });
 
-test("the manifest has the contract's shape (v3)", () => {
+test("the manifest has the contract's shape (v4)", () => {
   const s = createScreenSession({ id: contract.exampleSessionId, dir: "/d", startedAt: 1, recordClicks: true });
   drawLine(s, [0, 0], [10, 10], 2);
   recordClick(s, { x: 40, y: 62, at: 200 });
@@ -195,6 +211,8 @@ test("the manifest has the contract's shape (v3)", () => {
     regions: { 1: { x: 0, y: 0, width: 100, height: 100 } },
     crops: { 1: "/d/shot-01-n1.jpg" },
     clicks: { 1: { x: 0, y: 0, width: 100, height: 100 } },
+    app: "Safari",
+    title: "Alerts",
   });
   s.endedAt = 400; // the take stopped (the controller's finish)
   const m = screenSessionManifest(s);
@@ -410,6 +428,18 @@ test("near the edge of the view a rectangle's number takes the next place around
   assert.ok(d.x - r >= 0 && d.y - r >= 0 && d.x + r <= 30 && d.y + r <= 30);
 });
 
+test("a line's edge is dark under a light colour and light under a dark one, by one embeddable rule", () => {
+  const { casing, colors } = SCREEN_MODE;
+  assert.equal(lineCasingColor("#ffcc00", casing), casing.dark, "yellow");
+  assert.equal(lineCasingColor("#ffffff", casing), casing.dark, "white");
+  assert.equal(lineCasingColor("#0a84ff", casing), casing.light, "blue");
+  assert.equal(lineCasingColor("#ff3b30", casing), casing.light, "red");
+  assert.equal(lineCasingColor("not a colour", casing), casing.dark, "no colour reads as mid grey: a dark edge");
+  // eslint-disable-next-line no-new-func
+  const copy = new Function(`return (${lineCasingColor.toString()})`)();
+  for (const hex of colors) assert.equal(copy(hex, casing), lineCasingColor(hex, casing), hex);
+});
+
 test("the number is placed by the same function the overlay page embeds", () => {
   // Self-contained: it still works after a round trip through its source.
   // eslint-disable-next-line no-new-func
@@ -429,8 +459,14 @@ test("a stroke's live number is the rule's circle inside its display, and a poin
   const rect = drawLine(s, [300, 200], [500, 400], 10);
   const badge = liveBadge(rect);
   const r = SCREEN_MODE.badge.radius;
-  assert.equal(BADGE_LINE_GAP, SCREEN_MODE.badge.gap + SCREEN_MODE.strokeWidth / 2, "clear of the painted line");
-  assert.deepEqual({ x: badge.x, y: badge.y }, numberBadgeCenter("rect", rect.points, DISPLAY_1, r, BADGE_LINE_GAP));
+  const ring = SCREEN_MODE.badge.outline;
+  assert.equal(
+    BADGE_LINE_GAP,
+    SCREEN_MODE.badge.gap + ring + SCREEN_MODE.strokeWidth / 2 + SCREEN_MODE.casing.width,
+    "clear of the painted line and its edge",
+  );
+  // Placed with its outer ring in view, the disc's centre as far from the line as before.
+  assert.deepEqual({ x: badge.x, y: badge.y }, numberBadgeCenter("rect", rect.points, DISPLAY_1, r + ring, BADGE_LINE_GAP - ring));
   assert.equal(badge.radius, r);
   assert.equal(badgeAt([badge], badge.x + r - 0.5, badge.y)?.id, rect.id, "inside the circle");
   assert.equal(badgeAt([badge], badge.x + r * 0.8, badge.y + r * 0.8), null, "the corner of its square is outside");

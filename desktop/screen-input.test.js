@@ -109,6 +109,7 @@ const FRONT_WINDOW_CASES = [
   "the menu bar, the Dock and panels are not windows to capture",
   "an invisible or tiny window is passed over",
   "no window at all is no front window",
+  "the front window comes with its app and title",
 ];
 
 test("FrontWindow: the shot's window is the frontmost ordinary window that is not ours", { skip }, () => {

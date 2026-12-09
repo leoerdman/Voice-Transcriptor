@@ -57,9 +57,11 @@
 //                                                      off; it is back on and
 //                                                      the press it cut is
 //                                                      abandoned (see below)
-//           {"t":"front-window","id":n,"x":..,"y":..,"w":..,"h":..}  the answer to
-//                                                      that request; no x/y/w/h
-//                                                      when there is no front window
+//           {"t":"front-window","id":n,"x":..,"y":..,"w":..,"h":..,"app":"..","title":".."}
+//                                                      the answer to that request;
+//                                                      no x/y/w/h when there is no
+//                                                      front window; app/title only
+//                                                      when macOS names them
 //           {"t":"capture","id":n,"ok":true|false,"ms":n[,"reason":".."]}  the answer
 //                                                      to a capture: written, or
 //                                                      why not (the shell then
@@ -282,11 +284,13 @@ func answerFrontWindow(id: Int, exclude: [Int], minSide: Double) {
   var excluded = Set(exclude)
   excluded.insert(Int(getpid()))
   var answer: [String: Any] = ["t": "front-window", "id": id]
-  if let r = pickFrontWindow(onScreenWindows(), excluding: excluded, minSide: minSide) {
-    answer["x"] = Double(r.origin.x)
-    answer["y"] = Double(r.origin.y)
-    answer["w"] = Double(r.size.width)
-    answer["h"] = Double(r.size.height)
+  if let w = pickFrontWindow(onScreenWindows(), excluding: excluded, minSide: minSide) {
+    answer["x"] = Double(w.bounds.origin.x)
+    answer["y"] = Double(w.bounds.origin.y)
+    answer["w"] = Double(w.bounds.size.width)
+    answer["h"] = Double(w.bounds.size.height)
+    if !w.owner.isEmpty { answer["app"] = w.owner }
+    if !w.title.isEmpty { answer["title"] = w.title }
   }
   emit(answer)
 }

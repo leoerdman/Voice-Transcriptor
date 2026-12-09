@@ -25,12 +25,13 @@
  * contracts/screen-session.json.
  *
  * The Electron half — overlay windows, the tool palette, the native
- * mouse helper, screen capture — is ./screen-mode-controller.js. Two
- * functions here (`numberBadgeCenter`, `fitWithin`) are also embedded
- * verbatim into the overlay page, so the number the user sees live, the
- * one painted into the image and the circle a press must hit to delete
- * its stroke (`liveBadge`) are placed by one rule: they are
- * self-contained on purpose (no outside names).
+ * mouse helper, screen capture — is ./screen-mode-controller.js. Three
+ * functions here (`numberBadgeCenter`, `fitWithin`, `lineCasingColor`)
+ * are also embedded verbatim into the overlay page, so the number the
+ * user sees live, the one painted into the image and the circle a press
+ * must hit to delete its stroke (`liveBadge`) are placed by one rule, and
+ * a line's edge is chosen by one: they are self-contained on purpose (no
+ * outside names).
  *
  * Times are epoch milliseconds (`Date.now()`), never offsets: the renderer
  * owns the recording clock (`startAt`, the first audio sample) and turns
@@ -46,9 +47,38 @@ const SCREEN_MODE = Object.freeze({
   tools: Object.freeze(["rect", "pen"]),
   // 1.5 times thinner than the first 4 (user, 2026-11-21).
   strokeWidth: 2.5,
+  // A contrasting edge under every line, `width` DIP each side: dark under
+  // a light colour, light under a dark one (`lineCasingColor`), so the
+  // pair reads on any background — a yellow or white line on a light page
+  // was lost (docs/research/screen-annotation-for-agents.md).
+  casing: Object.freeze({ width: 1.25, dark: "rgba(0,0,0,0.6)", light: "rgba(255,255,255,0.9)", lumaThreshold: 0.5 }),
   // The number in a circle of the stroke's colour (DIP); the digit is
   // always black — every palette colour is bright (user, 2026-11-21).
-  badge: Object.freeze({ digitColor: "#000000", radius: 10, gap: 3, fontSize: 12, fontWeight: 700, fontFamily: "-apple-system, system-ui, sans-serif" }),
+  // Radius 14 and 16 pt bold (1.6.45, from 10 and 12): an image is read
+  // downscaled to ~1568 px, where the old disc was ~13 px with a 7-8 px
+  // digit. A thin double edge — light inside, dark outside (`outline` DIP
+  // each) — keeps the disc apart from any background. In a screenshot the
+  // disc is enlarged when needed so that its digit stays at least
+  // `minPreviewFontPx` in the preview (a whole 5K display is reduced
+  // ~3.5x); on the screen it is always this size.
+  badge: Object.freeze({
+    digitColor: "#000000",
+    radius: 14,
+    gap: 3,
+    outline: 1,
+    innerRingColor: "rgba(255,255,255,0.95)",
+    outerRingColor: "rgba(0,0,0,0.7)",
+    fontSize: 16,
+    fontWeight: 700,
+    fontFamily: "-apple-system, system-ui, sans-serif",
+    minPreviewFontPx: 14,
+  }),
+  // A pen stroke is framed in the screenshot by a dashed rectangle of its
+  // colour (its box plus `pad` DIP): models locate a box far better than
+  // a scribble (docs/research/screen-annotation-for-agents.md). Only in
+  // the picture: on the screen a box growing around the pen while it
+  // draws would cover what is being pointed at. A dot gets none.
+  penFrame: Object.freeze({ pad: 6, width: 1.5, dash: Object.freeze([6, 4]), minSide: 12 }),
   // The front window is the captured area only if it is at least this
   // big on its display (DIP): a sliver is not "the window the user means".
   // The helper is handed it with every request, so a tiny window on top is
@@ -74,7 +104,8 @@ const SCREEN_MODE = Object.freeze({
   // colour (DIP).
   clickMark: Object.freeze({ radius: 7, ring: 1.75, halo: 4, ringColor: "#000000", haloColor: "rgba(255,255,255,0.9)" }),
   // 3: click events (`type: "click"`) and a thin rectangle read as a line.
-  manifestVersion: 3,
+  // 4: a shot names the app and window in front (`app`, `title`).
+  manifestVersion: 4,
   // Shared with the backend — contracts/screen-session.json.
   stagingDirName: "screen-sessions",
   sessionDirPrefix: "screen-",
@@ -370,7 +401,20 @@ function numberBadgeCenter(tool, points, view, radius, gap) {
  * beside: the badge's gap plus half the line's width, so the circle clears
  * the painted line. One value for the overlay page and the hit-test.
  */
-const BADGE_LINE_GAP = SCREEN_MODE.badge.gap + SCREEN_MODE.strokeWidth / 2;
+const BADGE_LINE_GAP = SCREEN_MODE.badge.gap + SCREEN_MODE.badge.outline + SCREEN_MODE.strokeWidth / 2 + SCREEN_MODE.casing.width;
+
+/**
+ * The edge drawn under a line of `hex` (`#rrggbb`): dark under a light
+ * colour, light under a dark one — whatever the background, either the
+ * line or its edge stands out from it. Self-contained: embedded verbatim
+ * in the overlay page.
+ */
+function lineCasingColor(hex, casing) {
+  const v = /^#[0-9a-f]{6}$/i.test(String(hex)) ? String(hex) : "#808080";
+  const ch = (i) => parseInt(v.slice(i, i + 2), 16) / 255;
+  const luma = 0.299 * ch(1) + 0.587 * ch(3) + 0.114 * ch(5);
+  return luma > casing.lumaThreshold ? casing.dark : casing.light;
+}
 
 /**
  * A stroke's number on the screen, where the overlay draws it live: the
@@ -378,8 +422,10 @@ const BADGE_LINE_GAP = SCREEN_MODE.badge.gap + SCREEN_MODE.strokeWidth / 2;
  * drawn on (its `displayBounds`, the view the overlay is handed with it).
  */
 function liveBadge(stroke) {
-  const radius = SCREEN_MODE.badge.radius;
-  const c = numberBadgeCenter(stroke.tool, stroke.points, stroke.displayBounds, radius, BADGE_LINE_GAP);
+  const { radius, outline } = SCREEN_MODE.badge;
+  // Placed with its outer edge (the disc plus its dark ring) kept in view,
+  // as the overlay draws it; hit by the disc itself.
+  const c = numberBadgeCenter(stroke.tool, stroke.points, stroke.displayBounds, radius + outline, BADGE_LINE_GAP - outline);
   return { id: stroke.id, x: c.x, y: c.y, radius };
 }
 
@@ -573,14 +619,17 @@ function pendingStrokes(session) {
  * downscaled copy of the first image (absent ones are left out).
  * `clicks` maps each click the shot takes (those pending when the capture
  * began) to the captured region it lies in — null for a click outside
- * every captured area: it is still this shot's, with no place.
+ * every captured area: it is still this shot's, with no place. `app` and
+ * `title` name the app and window that were in front when the shot was
+ * asked for (the captured window, or — for a display shot — the window
+ * on top); "" when unknown.
  *
  * The screen is clean after a shot, so the next image starts at 1: the
  * strokes still on it (finished after the capture began, or kept from a
  * display that failed) take 1..k and the next stroke k+1. Returns the shot
  * record.
  */
-function recordShot(session, { at = Date.now(), files, strokeIds, reason, area = SHOT_AREA.DISPLAY, preview = "", regions = {}, crops = {}, clicks = {} }) {
+function recordShot(session, { at = Date.now(), files, strokeIds, reason, area = SHOT_AREA.DISPLAY, preview = "", regions = {}, crops = {}, clicks = {}, app = "", title = "" }) {
   const index = session.shots.length + 1;
   const wanted = new Set(strokeIds);
   const taken = [];
@@ -597,7 +646,7 @@ function recordShot(session, { at = Date.now(), files, strokeIds, reason, area =
     click.shot = index;
     click.region = clicks[click.id] ? { ...clicks[click.id] } : null;
   }
-  const shot = { index, at, files: files.slice(), strokeIds: taken, reason, area, preview };
+  const shot = { index, at, files: files.slice(), strokeIds: taken, reason, area, preview, app: frontName(app), title: frontName(title) };
   session.shots.push(shot);
   return shot;
 }
@@ -626,6 +675,18 @@ function deleteStroke(session, id) {
   if (!stroke) return null;
   session.strokes.splice(session.strokes.indexOf(stroke), 1);
   return stroke;
+}
+
+/**
+ * An app or window name as a shot keeps it: one line, spaces collapsed,
+ * at most `FRONT_NAME_MAX` characters (a browser tab's title can be a
+ * paragraph); "" for anything that is not a string.
+ */
+const FRONT_NAME_MAX = 120;
+function frontName(value) {
+  if (typeof value !== "string") return "";
+  const line = value.replace(/\s+/g, " ").trim();
+  return line.length > FRONT_NAME_MAX ? `${line.slice(0, FRONT_NAME_MAX - 1).trimEnd()}…` : line;
 }
 
 function shotFileName(index, displayOrdinal, displayCount) {
@@ -691,6 +752,8 @@ function screenSessionManifest(session) {
       files: shot.files.slice(),
       ...(shot.preview ? { preview: shot.preview } : {}),
       area: shot.area,
+      ...(shot.app ? { app: shot.app } : {}),
+      ...(shot.title ? { title: shot.title } : {}),
       strokes: shot.strokeIds.length,
       reason: shot.reason,
     });
@@ -725,7 +788,9 @@ module.exports = {
   endStroke,
   extendStroke,
   fitWithin,
+  frontName,
   isScreenSessionId,
+  lineCasingColor,
   liveBadge,
   liveBadges,
   numberBadgeCenter,
