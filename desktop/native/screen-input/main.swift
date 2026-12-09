@@ -12,7 +12,8 @@
 // stroke (drawn), and a tap on one of our own controls (delivered to the
 // app in-process, never through the window server). The rule is
 // PressClassifier (PressClassifier.swift); this file is the event tap and
-// the protocol around it.
+// the protocol around it. Because it lives for the whole take, it also
+// takes the take's screenshots (Capture.swift).
 //
 // Protocol — one JSON object per line.
 //   stdin : {"cmd":"controls","rects":[[x,y,w,h],...],"discs":[[cx,cy,r],...]}
@@ -24,6 +25,14 @@
 //                                                      where is the front window
 //                                                      (FrontWindow.swift)? Windows
 //                                                      under minSide are passed over
+//           {"cmd":"capture","id":n,"x":..,"y":..,"w":..,"h":..,"display":id,"owner":pid,"out":"/abs/file.png"}
+//                                                      a PNG of that rect (global
+//                                                      points) at the display's
+//                                                      native scale, without the
+//                                                      cursor or the owner's
+//                                                      overlays (Capture.swift)
+//           {"cmd":"capture-warm"}                     fetch the display list now,
+//                                                      ahead of the first capture
 //           {"cmd":"quit"}
 //   stdout: {"t":"ready"}
 //           {"t":"start","x":..,"y":..} {"t":"move","x":..,"y":..} {"t":"end","x":..,"y":..}
@@ -51,6 +60,11 @@
 //           {"t":"front-window","id":n,"x":..,"y":..,"w":..,"h":..}  the answer to
 //                                                      that request; no x/y/w/h
 //                                                      when there is no front window
+//           {"t":"capture","id":n,"ok":true|false,"ms":n[,"reason":".."]}  the answer
+//                                                      to a capture: written, or
+//                                                      why not (the shell then
+//                                                      falls back to screencapture);
+//                                                      `ms`: request to file written
 //           {"t":"hands-free","on":true|false}         left Option held on its
 //                                                      own / let go or chorded
 //                                                      (HandsFreeKey.swift):
@@ -277,9 +291,10 @@ func answerFrontWindow(id: Int, exclude: [Int], minSide: Double) {
   emit(answer)
 }
 
-// stdin reader: our controls' rectangles, front-window requests and quit. EOF (the app died or
-// closed the pipe) is a quit too — the tap must never outlive its owner,
-// or the user's mouse would stay captured.
+// stdin reader: our controls' rectangles, front-window and capture
+// requests, and quit. EOF (the app died or closed the pipe) is a quit
+// too — the tap must never outlive its owner, or the user's mouse would
+// stay captured.
 Thread.detachNewThread {
   while let line = readLine(strippingNewline: true) {
     guard let data = line.data(using: .utf8),
@@ -291,6 +306,28 @@ Thread.detachNewThread {
       let exclude = (obj["exclude"] as? [NSNumber])?.map { $0.intValue } ?? []
       let minSide = (obj["minSide"] as? NSNumber)?.doubleValue ?? 0
       answerFrontWindow(id: id, exclude: exclude, minSide: minSide)
+      continue
+    }
+    if cmd == "capture" {
+      // Started here, finished on ScreenCaptureKit's queues: the next line
+      // is read while the pixels are being taken.
+      let received = DispatchTime.now()
+      let id = (obj["id"] as? NSNumber)?.intValue ?? 0
+      let n = { (key: String) in (obj[key] as? NSNumber)?.doubleValue ?? 0 }
+      let display = CGDirectDisplayID(truncatingIfNeeded: (obj["display"] as? NSNumber)?.int64Value ?? 0)
+      let owner = pid_t(truncatingIfNeeded: (obj["owner"] as? NSNumber)?.intValue ?? 0)
+      guard let out = obj["out"] as? String, out.hasPrefix("/"), n("w") > 0, n("h") > 0 else {
+        emit(["t": "capture", "id": id, "ok": false, "ms": 0, "reason": "bad-request"])
+        continue
+      }
+      startCapture(CaptureRequest(
+        id: id, rect: CGRect(x: n("x"), y: n("y"), width: n("w"), height: n("h")),
+        display: display, owner: owner, out: URL(fileURLWithPath: out), received: received
+      ))
+      continue
+    }
+    if cmd == "capture-warm" {
+      warmCapture()
       continue
     }
     if cmd == "controls", let rects = obj["rects"] as? [[Double]] {

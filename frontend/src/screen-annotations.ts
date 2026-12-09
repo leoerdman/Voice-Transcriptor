@@ -119,6 +119,19 @@ export interface ScreenManifest {
   events: ScreenManifestEvent[];
 }
 
+/**
+ * A piece of the screen take's document text: words, or a mark drawn as
+ * itself — a stroke's numbered disc where its drawing began, its end where
+ * it was released, a click. Colours are the stroke's, as `#rrggbb`.
+ */
+export type ScreenTextPart =
+  | { kind: "text"; text: string }
+  | { kind: "stroke" | "strokeEnd"; n: number; color: string }
+  | { kind: "click" };
+
+/** What a mark is, for the document; its close (a stroke's) is the same stroke's `strokeEnd`. */
+export type ScreenMarkPart = { kind: "stroke"; n: number; color: string } | { kind: "click" };
+
 export interface ScreenMark {
   /** Offset into the recording's audio, ms. */
   atMs: number;
@@ -127,6 +140,8 @@ export interface ScreenMark {
   endMs?: number;
   /** What closes the span, placed only when words were said inside it. */
   closeText?: string;
+  /** The mark for the document; a mark without one reads there as its text. */
+  part?: ScreenMarkPart;
 }
 
 /** One screenshot's part of the transcript. */
@@ -156,6 +171,13 @@ export interface ScreenAnnotation {
   sections: ReadonlyArray<ScreenSection>;
   /** The take's folder (the manifest's); "" for none. */
   dir: string;
+  /**
+   * The document's compact head — what the take is, when, how many
+   * screenshots, the folder, and a legend drawn with the marks themselves.
+   * Absent on an annotation not made from a manifest: the document then
+   * opens with `header`.
+   */
+  intro?: ReadonlyArray<ScreenTextPart>;
 }
 
 export const EMPTY_SCREEN_ANNOTATION: ScreenAnnotation = Object.freeze({
@@ -176,6 +198,8 @@ const HEADER_TITLE = "Диктовка с рисованием по экрану
 /** The heading of what was said after the last screenshot. */
 export const AFTER_LAST_SHOT_HEADING = "### После последнего скрина";
 const UNSAVED_SHOT = "не сохранён (нет доступа к записи экрана)";
+/** The colour of a mark whose stroke has no palette colour, and of the legend's sample marks. */
+export const SCREEN_NEUTRAL_COLOR = "#8e8e93";
 
 /**
  * The file names, as forms the header states once (NN — the shot's
@@ -407,13 +431,20 @@ function strokeMark(s: NumberedStroke): ScreenMark {
     atMs: s.atMs,
     text: `[✏️${s.n}${words ? ` ${words}` : ""}]`,
     ...(s.endMs !== undefined ? { endMs: s.endMs, closeText: `[/${s.n}]` } : {}),
+    part: { kind: "stroke", n: s.n, color: markColor(s.event.color) },
   };
+}
+
+/** A stroke's colour as drawn, `#rrggbb` lowercase; neutral when it has none that reads as one. */
+function markColor(color: string | undefined): string {
+  const hex = String(color || "").trim().toLowerCase();
+  return /^#[0-9a-f]{6}$/.test(hex) ? hex : SCREEN_NEUTRAL_COLOR;
 }
 
 /** "[🖱 клик, вверху по центру]"; no place when it lay outside the captured area. */
 function clickMark(e: ScreenManifestEvent, origin: number): ScreenMark {
   const where = e.xPct !== undefined && e.yPct !== undefined ? `, ${regionWords(e.xPct, e.yPct)}` : "";
-  return { atMs: Math.max(0, e.at - origin), text: `[🖱 клик${where}]` };
+  return { atMs: Math.max(0, e.at - origin), text: `[🖱 клик${where}]`, part: { kind: "click" } };
 }
 
 function shotSaved(e: ScreenManifestEvent): boolean {
@@ -498,6 +529,50 @@ function header(manifest: ScreenManifest, shotCount: number, hasClicks: boolean)
   ].join("\n");
 }
 
+/** "10.12.2026 04:51", local time; "" for no time. */
+function takeStamp(epochMs: number): string {
+  if (!(epochMs > 0)) return "";
+  const d = new Date(epochMs);
+  const two = (n: number) => String(n).padStart(2, "0");
+  return `${two(d.getDate())}.${two(d.getMonth() + 1)}.${d.getFullYear()} ${two(d.getHours())}:${two(d.getMinutes())}`;
+}
+
+/** Append words to parts, joining them to words that end the parts. */
+function pushText(parts: ScreenTextPart[], text: string): void {
+  if (!text) return;
+  const last = parts[parts.length - 1];
+  if (last && last.kind === "text") last.text += text;
+  else parts.push({ kind: "text", text });
+}
+
+/**
+ * The document's head: one line on what the take is, one on where its
+ * full-size files are, one legend drawn with the marks themselves.
+ */
+function documentIntro(manifest: ScreenManifest, shotCount: number, hasClicks: boolean): ScreenTextPart[] {
+  const v2 = manifest.version >= 2;
+  const parts: ScreenTextPart[] = [];
+  pushText(parts, [HEADER_TITLE, shotCountWords(shotCount), takeStamp(manifest.startedAt)].filter(Boolean).join(" · "));
+  if (manifest.dir) {
+    const crops = v2 ? `, ${FILE_NAME_FORMS.crop} — вырезка штриха K` : "";
+    pushText(parts, `\nПапка: ${manifest.dir} · ${FILE_NAME_FORMS.shot} — скрин в полном размере${crops}`);
+  }
+  pushText(parts, "\n");
+  const sample = { n: 1, color: SCREEN_NEUTRAL_COLOR };
+  parts.push({ kind: "stroke", ...sample });
+  pushText(parts, v2
+    ? " — штрих 1, начат здесь (на картинке — тот же номер в кружке того же цвета), "
+    : " — штрих 1 по порядку рисования на скрине, начат здесь, ");
+  parts.push({ kind: "strokeEnd", ...sample });
+  pushText(parts, " — отпущен здесь");
+  if (hasClicks) {
+    pushText(parts, "; ");
+    parts.push({ kind: "click" });
+    pushText(parts, " — клик мышью (кольцо на картинке)");
+  }
+  return parts;
+}
+
 /**
  * The marks, header and sections of one screen take, its times relative
  * to the recording's audio. The origin is the archived ``audioStartedAt``;
@@ -522,7 +597,13 @@ export function screenAnnotationFromManifest(manifest: ScreenManifest, fallbackS
     sections.push(shotSection(manifest, event, spanStart, atMs, strokes));
     spanStart = atMs;
   }
-  return { marks, header: header(manifest, sections.length, clicks.length > 0), sections, dir: manifest.dir };
+  return {
+    marks,
+    header: header(manifest, sections.length, clicks.length > 0),
+    sections,
+    dir: manifest.dir,
+    intro: documentIntro(manifest, sections.length, clicks.length > 0),
+  };
 }
 
 /** The annotation adds something to a transcript. */
@@ -578,6 +659,37 @@ interface Placed {
    *  a screenshot is still that screenshot's. */
   rank: 0 | 1 | 2;
   text: string;
+  /** The mark as the document draws it; none for a section end. */
+  part?: ScreenTextPart;
+}
+
+/** One run of the cut: as the digest writes it, and as the document draws it. */
+interface PlacedRun {
+  text: string;
+  parts: ScreenTextPart[];
+}
+
+/** A piece of a run being built: words or whitespace, or a mark. */
+interface RunPiece {
+  text: string;
+  part?: ScreenTextPart;
+}
+
+/** The pieces as one run: the digest's text, trimmed, and the same as parts, trimmed alike. */
+function finishRun(pieces: ReadonlyArray<RunPiece>): PlacedRun {
+  const parts: ScreenTextPart[] = [];
+  for (const piece of pieces) {
+    if (piece.part) parts.push(piece.part);
+    else pushText(parts, piece.text);
+  }
+  const first = parts[0];
+  if (first && first.kind === "text") first.text = first.text.trimStart();
+  const last = parts[parts.length - 1];
+  if (last && last.kind === "text") last.text = last.text.trimEnd();
+  return {
+    text: pieces.map((p) => p.text).join("").trim(),
+    parts: parts.filter((p) => p.kind !== "text" || p.text),
+  };
 }
 
 /**
@@ -586,7 +698,7 @@ interface Placed {
  * to. Each run keeps the words' own spacing and line breaks; with no
  * words at all, a run lists its marks one per line.
  */
-function placeRuns(body: string, annotation: ScreenAnnotation, opts: AnnotateOptions): string[] {
+function placeRuns(body: string, annotation: ScreenAnnotation, opts: AnnotateOptions): PlacedRun[] {
   const tokens = body ? body.split(/(\s+)/) : [];
   const wordTokenIndexes: number[] = [];
   tokens.forEach((t, i) => { if (t && !/^\s+$/.test(t)) wordTokenIndexes.push(i); });
@@ -598,21 +710,27 @@ function placeRuns(body: string, annotation: ScreenAnnotation, opts: AnnotateOpt
   const placed: Placed[] = [];
   for (const mark of annotation.marks) {
     const k = boundary(mark.atMs);
-    placed.push({ k, ms: mark.atMs, rank: 1, text: mark.text });
+    const part: ScreenTextPart = mark.part || { kind: "text", text: mark.text };
+    placed.push({ k, ms: mark.atMs, rank: 1, text: mark.text, part });
     if (mark.closeText && mark.endMs !== undefined) {
       const end = boundary(mark.endMs);
-      if (end > k) placed.push({ k: end, ms: mark.endMs, rank: 0, text: mark.closeText });
+      const close: ScreenTextPart = mark.part?.kind === "stroke"
+        ? { kind: "strokeEnd", n: mark.part.n, color: mark.part.color }
+        : { kind: "text", text: mark.closeText };
+      if (end > k) placed.push({ k: end, ms: mark.endMs, rank: 0, text: mark.closeText, part: close });
     }
   }
-  for (const section of annotation.sections) placed.push({ k: boundary(section.atMs), ms: section.atMs, rank: 2, text: "" });
+  for (const section of annotation.sections) {
+    placed.push({ k: boundary(section.atMs), ms: section.atMs, rank: 2, text: "" });
+  }
   // Equal keys keep their input order (stable sort): marks by time.
   placed.sort((a, b) => a.k - b.k || a.ms - b.ms || a.rank - b.rank);
 
-  const runs: string[] = [];
-  let run: string[] = [];
+  const runs: PlacedRun[] = [];
+  let run: RunPiece[] = [];
   let cursor = 0;
   const endRun = () => {
-    runs.push(run.join("").trim());
+    runs.push(finishRun(run));
     run = [];
   };
   const putMarks = (k: number, before: boolean) => {
@@ -624,9 +742,10 @@ function placeRuns(body: string, annotation: ScreenAnnotation, opts: AnnotateOpt
         endRun();
         continue;
       }
+      const mark: RunPiece = { text: p.text, part: p.part };
       // With no words, a run is its marks alone, one per line.
-      if (before) run.push(p.text, " ");
-      else run.push(run.length ? (wordCount ? " " : "\n") : "", p.text);
+      if (before) run.push(mark, { text: " " });
+      else run.push({ text: run.length ? (wordCount ? " " : "\n") : "" }, mark);
     }
   };
   let word = 0;
@@ -636,7 +755,7 @@ function placeRuns(body: string, annotation: ScreenAnnotation, opts: AnnotateOpt
       word += 1;
     }
     if (/^\s+$/.test(tokens[i]) && !run.length) continue;
-    run.push(tokens[i]);
+    run.push({ text: tokens[i] });
   }
   putMarks(wordCount, false);
   endRun();
@@ -663,9 +782,9 @@ export function annotateTranscript(
   const blocks: string[] = [annotation.header];
   if (!body) blocks.push(String(opts.silence || "").trim());
   annotation.sections.forEach((section, i) => {
-    blocks.push([section.heading, section.detail, runs[i]].filter(Boolean).join("\n"));
+    blocks.push([section.heading, section.detail, runs[i].text].filter(Boolean).join("\n"));
   });
-  const after = runs[annotation.sections.length];
+  const after = runs[annotation.sections.length].text;
   if (after) blocks.push(annotation.sections.length ? `${AFTER_LAST_SHOT_HEADING}\n${after}` : after);
   return blocks.filter((block) => block.trim()).join("\n\n");
 }
@@ -674,34 +793,34 @@ export function annotateTranscript(
 export interface ScreenDocumentPage {
   /** "Скрин 7 · 01:04–02:47" */
   title: string;
-  /** The frames of its strokes on one line; "" with none. */
-  detail: string;
   /** Absolute path of its picture; "" when it was not saved. */
   image: string;
   /** What was said up to it, since the previous one, marks in place. */
-  text: string;
+  text: ScreenTextPart[];
 }
 
 /**
  * A screen take's result as pages — what the desktop shell lays out as a
- * PDF (desktop/screen-pdf.js validates it). The same header, sections and
- * runs `annotateTranscript` joins into the text digest.
+ * PDF (desktop/screen-pdf.js validates it). The same sections and runs
+ * `annotateTranscript` joins into the text digest, with the marks as
+ * structured parts the PDF draws as themselves. What the picture already
+ * shows — a stroke's frame and place — is left to the picture.
  */
 export interface ScreenDocument {
   /** The take's folder: every picture is in it, and the PDF goes there. */
   dir: string;
-  /** The header (and, with nothing said, what stands for the words). */
-  intro: string;
+  /** The compact head (and, with nothing said, what stands for the words). */
+  intro: ScreenTextPart[];
   pages: ScreenDocumentPage[];
-  /** What was said after the last screenshot; "" for nothing. */
-  after: string;
+  /** What was said after the last screenshot; empty for nothing. */
+  after: ScreenTextPart[];
 }
 
 /**
  * The document of a screen take: the text `annotateTranscript` would give,
- * cut the same way, one page per screenshot. With nothing said
- * ``opts.silence`` follows the header in the intro, as it heads the
- * digest's body.
+ * cut the same way by the same placement, one page per screenshot. With
+ * nothing said ``opts.silence`` closes the intro, as it heads the digest's
+ * body.
  */
 export function screenDocumentFromTranscript(
   text: string,
@@ -710,16 +829,19 @@ export function screenDocumentFromTranscript(
 ): ScreenDocument {
   const body = String(text || "").trim();
   const runs = placeRuns(body, annotation, opts);
+  const intro: ScreenTextPart[] = annotation.intro
+    ? annotation.intro.map((part) => ({ ...part }))
+    : annotation.header ? [{ kind: "text", text: annotation.header }] : [];
   const silence = body ? "" : String(opts.silence || "").trim();
+  if (silence) pushText(intro, intro.length ? `\n${silence}` : silence);
   return {
     dir: annotation.dir,
-    intro: [annotation.header, silence].filter(Boolean).join("\n\n"),
+    intro,
     pages: annotation.sections.map((section, i) => ({
       title: section.title,
-      detail: section.detail,
       image: section.image,
-      text: runs[i] || "",
+      text: runs[i].parts,
     })),
-    after: runs[annotation.sections.length] || "",
+    after: runs[annotation.sections.length].parts,
   };
 }

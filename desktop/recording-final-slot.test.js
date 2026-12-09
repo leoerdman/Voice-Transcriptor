@@ -42,9 +42,13 @@ test("validator accepts a provisional payload and an empty text", () => {
 // Screen mode's PDF rides with the final transcript (desktop/screen-pdf.js).
 const SCREEN_DOC = {
   dir: "/rec/take.screens",
-  intro: "Диктовка с рисованием по экрану",
-  pages: [{ title: "Скрин 1 · 00:00–00:05", detail: "", image: "/rec/take.screens/shot-01-preview.jpg", text: "раз два" }],
-  after: "три",
+  intro: [{ kind: "text", text: "Диктовка с рисованием по экрану" }],
+  pages: [{
+    title: "Скрин 1 · 00:00–00:05",
+    image: "/rec/take.screens/shot-01-preview.jpg",
+    text: [{ kind: "text", text: "раз " }, { kind: "stroke", n: 1, color: "#ffcc00" }, { kind: "text", text: " два" }],
+  }],
+  after: [{ kind: "text", text: "три" }],
 };
 const FINAL = { recordingId: 3, text: "digest", final: true, kind: "transcript" };
 
@@ -56,6 +60,8 @@ test("validator drops the whole payload for an invalid screen document", () => {
   const outside = { ...SCREEN_DOC, pages: [{ ...SCREEN_DOC.pages[0], image: "/etc/shot.jpg" }] };
   assert.equal(validateRecordingFinalPayload({ ...FINAL, document: outside }), null);
   assert.equal(validateRecordingFinalPayload({ ...FINAL, document: "x" }), null);
+  const badColor = { ...SCREEN_DOC, after: [{ kind: "stroke", n: 1, color: "red" }] };
+  assert.equal(validateRecordingFinalPayload({ ...FINAL, document: badColor }), null);
 });
 
 test("validator refuses a screen document on anything but a final transcript", () => {

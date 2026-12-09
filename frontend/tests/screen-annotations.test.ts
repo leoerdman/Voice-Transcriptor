@@ -15,8 +15,10 @@ import {
   screenSessionDurationMs,
   speechFractionAt,
   wordStartsFromSegments,
+  SCREEN_NEUTRAL_COLOR,
   type ScreenAnnotation,
   type ScreenMark,
+  type ScreenTextPart,
 } from "../src/screen-annotations";
 
 const START = 1_700_000_000_000;
@@ -234,28 +236,65 @@ describe("the transcript of a screen take, one section per screenshot", () => {
   });
 });
 
+/** "10.12.2026 04:51" in local time — the stamp the document's head carries. */
+function localStamp(epochMs: number): string {
+  const d = new Date(epochMs);
+  const two = (n: number) => String(n).padStart(2, "0");
+  return `${two(d.getDate())}.${two(d.getMonth() + 1)}.${d.getFullYear()} ${two(d.getHours())}:${two(d.getMinutes())}`;
+}
+
+const NEUTRAL = { n: 1, color: SCREEN_NEUTRAL_COLOR };
+const DOC_INTRO: ScreenTextPart[] = [
+  {
+    kind: "text",
+    text: `Диктовка с рисованием по экрану · 3 скрина · ${localStamp(START)}\n` +
+      `Папка: ${DIR} · shot-NN.png — скрин в полном размере, shot-NN-nK.jpg — вырезка штриха K\n`,
+  },
+  { kind: "stroke", ...NEUTRAL },
+  { kind: "text", text: " — штрих 1, начат здесь (на картинке — тот же номер в кружке того же цвета), " },
+  { kind: "strokeEnd", ...NEUTRAL },
+  { kind: "text", text: " — отпущен здесь; " },
+  { kind: "click" },
+  { kind: "text", text: " — клик мышью (кольцо на картинке)" },
+];
+const YELLOW = { n: 1, color: "#ffcc00" };
+
 describe("the document of a screen take, one page per screenshot", () => {
-  it("cuts the transcript exactly as the text digest does: header, a page per shot, what came after", () => {
+  it("cuts the transcript exactly as the text digest does, the marks as parts the PDF draws", () => {
     const doc = screenDocumentFromTranscript(SPOKEN, fixtureAnnotation, DURATION);
     expect(doc).toEqual({
       dir: DIR,
-      intro: HEADER,
+      intro: DOC_INTRO,
       pages: [
         {
           title: "Скрин 1 · 00:00–00:25",
-          detail: "Штрихи: 1 — 5–25% × 8–18%; 2 — 60–70% × 40–52%",
           image: `${DIR}/shot-01-preview.jpg`,
-          text: "сейчас жёлтым [✏️1 жёлтый, вверху слева] обведу [/1] вот [✏️2 красный обвод, в центре] эту",
+          text: [
+            { kind: "text", text: "сейчас жёлтым " },
+            { kind: "stroke", ...YELLOW },
+            { kind: "text", text: " обведу " },
+            { kind: "strokeEnd", ...YELLOW },
+            { kind: "text", text: " вот " },
+            // The colour as drawn, lowercased.
+            { kind: "stroke", n: 2, color: "#ff3b30" },
+            { kind: "text", text: " эту" },
+          ],
         },
-        { title: "Скрин 2 · 00:25–00:40", detail: "", image: `${DIR}/shot-02-preview.jpg`, text: "шапку она съехала" },
+        { title: "Скрин 2 · 00:25–00:40", image: `${DIR}/shot-02-preview.jpg`, text: [{ kind: "text", text: "шапку она съехала" }] },
         {
           title: "Скрин 3 · 00:40–01:00",
-          detail: "Штрихи: 1 — 40–70% × 85%",
           image: `${DIR}/shot-03.png`,
-          text: "а [🖱 клик, справа] здесь [✏️1 линия, внизу по центру] всё нормально",
+          text: [
+            { kind: "text", text: "а " },
+            { kind: "click" },
+            { kind: "text", text: " здесь " },
+            // A colour off the palette has no name in the digest, but the disc is drawn in it.
+            { kind: "stroke", n: 1, color: "#123456" },
+            { kind: "text", text: " всё нормально" },
+          ],
         },
       ],
-      after: "спасибо пока",
+      after: [{ kind: "text", text: "спасибо пока" }],
     });
   });
 
@@ -264,17 +303,67 @@ describe("the document of a screen take, one page per screenshot", () => {
     expect(annotateTranscript(SPOKEN, fixtureAnnotation, DURATION)).toBe(EXPECTED);
   });
 
-  it("with nothing said: the stop's reason follows the header in the intro, each page has its marks alone", () => {
+  it("drops what the picture shows: no frames, no places, no file names in the pages", () => {
+    const doc = screenDocumentFromTranscript(SPOKEN, fixtureAnnotation, DURATION);
+    const words = JSON.stringify(doc.pages);
+    expect(words).not.toContain("Штрихи");
+    expect(words).not.toContain("вверху");
+    expect(words).not.toContain("[✏️");
+    expect(doc.pages.map((p) => Object.keys(p).sort())).toEqual(Array(3).fill(["image", "text", "title"]));
+  });
+
+  it("with nothing said: the stop's reason closes the intro, each page has its marks alone", () => {
     const doc = screenDocumentFromTranscript("", fixtureAnnotation, { ...DURATION, silence: "[ Silence ]" });
-    expect(doc.intro).toBe(`${HEADER}\n\n[ Silence ]`);
-    expect(doc.pages[0].text).toBe("[✏️1 жёлтый, вверху слева]\n[✏️2 красный обвод, в центре]");
-    expect(doc.pages[1].text).toBe("");
-    expect(doc.after).toBe("");
+    expect(doc.intro).toEqual([
+      ...DOC_INTRO.slice(0, -1),
+      { kind: "text", text: " — клик мышью (кольцо на картинке)\n[ Silence ]" },
+    ]);
+    expect(doc.pages[0].text).toEqual([
+      { kind: "stroke", ...YELLOW },
+      { kind: "text", text: "\n" },
+      { kind: "stroke", n: 2, color: "#ff3b30" },
+    ]);
+    expect(doc.pages[1].text).toEqual([]);
+    expect(doc.after).toEqual([]);
   });
 
   it("the silence is ignored when words were said", () => {
     const doc = screenDocumentFromTranscript(SPOKEN, fixtureAnnotation, { ...DURATION, silence: "[ Silence ]" });
-    expect(doc.intro).toBe(HEADER);
+    expect(doc.intro).toEqual(DOC_INTRO);
+  });
+
+  it("the head mentions clicks only when the take has any, and v1 strokes by their order", () => {
+    const noClicks = parseScreenManifest({ ...fixtureRaw, events: fixtureRaw.events.filter((e) => e.type !== "click") })!;
+    const intro = screenDocumentFromTranscript(SPOKEN, screenAnnotationFromManifest(noClicks), DURATION).intro;
+    expect(intro.some((p) => p.kind === "click")).toBe(false);
+    expect(intro[intro.length - 1]).toEqual({ kind: "text", text: " — отпущен здесь" });
+    const v1 = parseScreenManifest({ dir: "/d", startedAt: START, events: [{ type: "shot", at: START + 1000, shot: 1, files: ["/d/shot-01.png"] }] })!;
+    const v1Intro = screenDocumentFromTranscript("раз", screenAnnotationFromManifest(v1, START), { durationMs: 2000 }).intro;
+    expect(v1Intro[0]).toEqual({
+      kind: "text",
+      text: `Диктовка с рисованием по экрану · 1 скрин · ${localStamp(START)}\nПапка: /d · shot-NN.png — скрин в полном размере\n`,
+    });
+    expect(v1Intro[2]).toEqual({ kind: "text", text: " — штрих 1 по порядку рисования на скрине, начат здесь, " });
+  });
+
+  it("a stroke with no colour of its own is drawn neutral", () => {
+    const m = parseScreenManifest({
+      version: 3,
+      dir: "/d",
+      events: [
+        { type: "stroke", at: START + 1000, shot: 1, n: 1, color: "red" },
+        { type: "shot", at: START + 2000, shot: 1, files: ["/d/shot-01.png"] },
+      ],
+    })!;
+    const doc = screenDocumentFromTranscript("", screenAnnotationFromManifest(m, START), { durationMs: 3000 });
+    expect(doc.pages[0].text).toEqual([{ kind: "stroke", n: 1, color: SCREEN_NEUTRAL_COLOR }]);
+  });
+
+  it("a hand-made annotation without a head or structured marks reads as its text", () => {
+    const hand: ScreenAnnotation = { marks: [{ atMs: 0, text: "[x]" }], header: "Шапка", sections: [], dir: "/d" };
+    const doc = screenDocumentFromTranscript("раз", hand, { durationMs: 1000 });
+    expect(doc.intro).toEqual([{ kind: "text", text: "Шапка" }]);
+    expect(doc.after).toEqual([{ kind: "text", text: "[x] раз" }]);
   });
 
   it("an unsaved shot has no image; a multi-display shot shows its preview", () => {
@@ -297,7 +386,7 @@ describe("the document of a screen take, one page per screenshot", () => {
     const m = parseScreenManifest({ version: 3, dir: "/d", events: [{ type: "click", at: START + 5_000 }] })!;
     const doc = screenDocumentFromTranscript("раз два три четыре", screenAnnotationFromManifest(m, START), { durationMs: 10_000 });
     expect(doc.pages).toEqual([]);
-    expect(doc.after).toBe("раз два [🖱 клик] три четыре");
+    expect(doc.after).toEqual([{ kind: "text", text: "раз два " }, { kind: "click" }, { kind: "text", text: " три четыре" }]);
   });
 });
 

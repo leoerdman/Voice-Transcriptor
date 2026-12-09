@@ -1,33 +1,63 @@
 "use strict";
 
-// A screen take's result as a PDF — one page per screenshot: the picture
-// with its strokes and numbers, then what was said up to it with the
-// marks in place, then what was said after the last one.
+// A screen take's result as a PDF, laid out for reading on a screen —
+// landscape 16:9 pages, each screenshot as large as the page allows with
+// what was said beside it.
 //
 // The renderer owns WHAT the document says: it cuts the transcript into
 // the same sections and runs the text digest is made of
 // (frontend/src/screen-annotations.ts, screenDocumentFromTranscript) and
 // hands the result over with its final text (recording-final's
-// `document`). This module owns how it LOOKS and how it is made:
+// `document`), the marks as structured parts rather than bracketed text.
+// This module owns how it LOOKS and how it is made:
 //
-//   * validateScreenDocument — the one door: the shape, sizes, and that
-//     every image is a .jpg/.png inside the take's own folder;
-//   * screenPdfHtml — the page, every string escaped;
+//   * validateScreenDocument — the one door: the shape, sizes, colours,
+//     and that every image is a .jpg/.png inside the take's own folder;
+//   * screenPdfHtml — the page, CSS only, every string escaped:
+//       - a screenshot with something said or drawn gets a page: the
+//         picture floated left at the full page height, the title and the
+//         words on the right, flowing under the picture and on to the next
+//         page when they are long; the first page's column opens with the
+//         document's head;
+//       - screenshots with nothing said or drawn on them (a burst of
+//         snapshots) share a page, up to four in a grid, so they cost no
+//         empty pages;
+//       - a stroke is drawn where its drawing began as a disc in its
+//         colour with its number (the number circled on the picture), and
+//         "/N" underlined in its colour where it was released; a click is
+//         "🖱". They are real text, so the PDF's text layer reads
+//         "… 1 вот так /1 …", as the head's legend explains;
+//       - what was said after the last screenshot follows on: beside the
+//         last picture when there is room, else on a page of its own;
 //   * createScreenPdfRenderer — one hidden, sandboxed window with
 //     JavaScript off, warmed when a screen take starts so the end of the
 //     take pays only for the layout and printToPDF; the PDF is written
 //     into the take's folder, beside its screenshots, and lives and goes
-//     with the recording.
+//     with the recording. The pictures are the shell's previews (at most
+//     1568 px): nothing is resized here.
 
 const SCREEN_PDF = Object.freeze({
   maxPages: 500,
   maxTextChars: 400000,
   maxLineChars: 2000,
+  // Words and marks over the whole document.
+  maxParts: 50000,
+  maxStrokeNumber: 9999,
   imageExtensions: Object.freeze([".jpg", ".png"]),
+  // The page, mm: 16:9 landscape — a page fills a screen in a viewer,
+  // and a screenshot fills most of a page — and the margin all round.
+  page: Object.freeze({ width: 297, height: 167, margin: 4 }),
+  // The words' column beside a picture, mm (about 40 characters a line),
+  // and the gap before it: a 16:10 screenshot then takes 221 × 138 mm.
+  column: 64,
+  gap: 4,
+  // Screenshots with nothing said or drawn share a page, this many at most.
+  gridMax: 4,
   // The page the renderer lays out is written here (overwritten every
   // time, never deleted): a file: page is what may show file: images.
   pageFileName: "transcriptor-screen-pdf.html",
   afterLastShotTitle: "После последнего скрина",
+  unsavedShot: "Снимок не сохранён",
   // The hidden window, once warm, waits this long for the take's end
   // before it is let go.
   idleCloseMs: 10 * 60 * 1000,
@@ -35,41 +65,75 @@ const SCREEN_PDF = Object.freeze({
   afterBuildKeepMs: 30 * 1000,
 });
 
+const PART_KINDS = new Set(["text", "stroke", "strokeEnd", "click"]);
+const HEX_COLOR = /^#[0-9a-f]{6}$/i;
+
 function boundedString(value, max) {
   return typeof value === "string" && value.length <= max ? value : null;
 }
 
 /**
+ * Parts checked and copied (only their own keys); null when anything is
+ * off. `budget` counts characters and parts over the whole document.
+ */
+function validateParts(raw, budget) {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw)) return null;
+  budget.parts += raw.length;
+  if (budget.parts > SCREEN_PDF.maxParts) return null;
+  const out = [];
+  for (const part of raw) {
+    if (!part || typeof part !== "object" || Array.isArray(part) || !PART_KINDS.has(part.kind)) return null;
+    if (part.kind === "text") {
+      const text = boundedString(part.text, SCREEN_PDF.maxTextChars);
+      if (text === null) return null;
+      budget.chars += text.length;
+      if (budget.chars > SCREEN_PDF.maxTextChars) return null;
+      out.push({ kind: "text", text });
+    } else if (part.kind === "click") {
+      out.push({ kind: "click" });
+    } else {
+      const n = part.n;
+      if (!Number.isInteger(n) || n < 1 || n > SCREEN_PDF.maxStrokeNumber) return null;
+      if (typeof part.color !== "string" || !HEX_COLOR.test(part.color)) return null;
+      out.push({ kind: part.kind, n, color: part.color.toLowerCase() });
+    }
+  }
+  return out;
+}
+
+/**
  * The document the renderer sent, checked; null when anything is off.
- * `{dir, intro, pages: [{title, detail, image, text}], after}` — `image`
- * is "" for a screenshot that was not saved.
+ * `{dir, intro, pages: [{title, image, text}], after}` — `intro`, `text`
+ * and `after` are parts (`{kind: "text", text}`, `{kind: "stroke" |
+ * "strokeEnd", n, color: "#rrggbb"}`, `{kind: "click"}`); `image` is ""
+ * for a screenshot that was not saved.
  */
 function validateScreenDocument(raw, path = require("node:path")) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const dir = boundedString(raw.dir, 4096);
   if (!dir || !path.isAbsolute(dir)) return null;
   const root = path.resolve(dir);
-  const intro = boundedString(raw.intro ?? "", SCREEN_PDF.maxTextChars);
-  const after = boundedString(raw.after ?? "", SCREEN_PDF.maxTextChars);
+  const budget = { chars: 0, parts: 0 };
+  const intro = validateParts(raw.intro, budget);
+  const after = validateParts(raw.after, budget);
   if (intro === null || after === null) return null;
   if (!Array.isArray(raw.pages) || raw.pages.length > SCREEN_PDF.maxPages) return null;
-  let total = intro.length + after.length;
   const pages = [];
   for (const page of raw.pages) {
-    if (!page || typeof page !== "object") return null;
+    if (!page || typeof page !== "object" || Array.isArray(page)) return null;
     const title = boundedString(page.title, SCREEN_PDF.maxLineChars);
-    const detail = boundedString(page.detail ?? "", SCREEN_PDF.maxTextChars);
-    const text = boundedString(page.text ?? "", SCREEN_PDF.maxTextChars);
     const image = boundedString(page.image ?? "", 4096);
-    if (title === null || detail === null || text === null || image === null) return null;
+    const text = validateParts(page.text, budget);
+    if (title === null || image === null || text === null) return null;
     if (image) {
       const resolved = path.resolve(image);
       if (path.dirname(resolved) !== root) return null;
       if (!SCREEN_PDF.imageExtensions.includes(path.extname(resolved).toLowerCase())) return null;
     }
-    total += title.length + detail.length + text.length;
-    if (total > SCREEN_PDF.maxTextChars) return null;
-    pages.push({ title, detail, image: image ? path.resolve(image) : "", text });
+    budget.chars += title.length;
+    if (budget.chars > SCREEN_PDF.maxTextChars) return null;
+    pages.push({ title, image: image ? path.resolve(image) : "", text });
   }
   return { dir: root, intro, pages, after };
 }
@@ -86,33 +150,126 @@ function screenPdfFileName(dir, path = require("node:path")) {
   return `${base}.pdf`;
 }
 
-/** The page, laid out for A4 and printToPDF. */
-function screenPdfHtml(doc, pathToFileURL = require("node:url").pathToFileURL) {
-  const block = (cls, text) => (text ? `<div class="${cls}">${escapeHtml(text)}</div>` : "");
-  const sections = doc.pages.map((page) => [
-    `<section>`,
-    `<h2>${escapeHtml(page.title)}</h2>`,
-    page.image ? `<img src="${escapeHtml(pathToFileURL(page.image).href)}">` : "",
-    block("detail", page.detail),
-    block("text", page.text),
-    `</section>`,
-  ].join(""));
-  if (doc.after) {
-    sections.push(`<section><h2>${escapeHtml(SCREEN_PDF.afterLastShotTitle)}</h2>${block("text", doc.after)}</section>`);
-  }
-  return `<!doctype html><html lang="ru"><head><meta charset="utf-8"><style>
-@page { size: A4; margin: 12mm 12mm 14mm; }
+/** Dark ink on a light disc (yellow, white), white on the rest. */
+function discInk(hex) {
+  const [r, g, b] = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255);
+  return 0.299 * r + 0.587 * g + 0.114 * b > 0.6 ? "#111" : "#fff";
+}
+
+/** Parts as inline HTML; colours come only from validated `#rrggbb`. */
+function partsHtml(parts) {
+  return parts.map((part) => {
+    if (part.kind === "text") return escapeHtml(part.text);
+    if (part.kind === "click") return '<span class="click">🖱</span>';
+    const color = HEX_COLOR.test(part.color) ? part.color.toLowerCase() : "#8e8e93";
+    const n = escapeHtml(String(part.n));
+    if (part.kind === "stroke") {
+      return `<span class="disc" style="background:${color};color:${discInk(color)}">${n}</span>`;
+    }
+    return `<span class="end" style="border-bottom-color:${color}">/${n}</span>`;
+  }).join("");
+}
+
+function imageHtml(page, pathToFileURL) {
+  return page.image
+    ? `<img class="shot" src="${escapeHtml(pathToFileURL(page.image).href)}">`
+    : `<div class="shot missing">${escapeHtml(SCREEN_PDF.unsavedShot)}</div>`;
+}
+
+/**
+ * The pages to lay out, in order: a screenshot with words or marks is a
+ * `shot` of its own; a run of screenshots with neither is cut into
+ * `grid`s of at most `gridMax` (a lone one is a plain `shot`). The first
+ * screenshot is always a `shot`: its column carries the head.
+ */
+function screenPdfLayout(pages) {
+  const out = [];
+  let quiet = [];
+  const flush = () => {
+    for (let i = 0; i < quiet.length; i += SCREEN_PDF.gridMax) {
+      const group = quiet.slice(i, i + SCREEN_PDF.gridMax);
+      out.push(group.length > 1 ? { kind: "grid", pages: group } : { kind: "shot", page: group[0] });
+    }
+    quiet = [];
+  };
+  pages.forEach((page, i) => {
+    if (i > 0 && !page.text.length) {
+      quiet.push(page);
+      return;
+    }
+    flush();
+    out.push({ kind: "shot", page });
+  });
+  flush();
+  return out;
+}
+
+/** The page's style; sizes from SCREEN_PDF so the layout has one source. */
+function screenPdfCss() {
+  const { width, height, margin } = SCREEN_PDF.page;
+  const bodyW = width - 2 * margin;
+  // A hair under the page body, so rounding never pushes a picture over.
+  const bodyH = height - 2 * margin - 0.5;
+  const pictureW = bodyW - SCREEN_PDF.column - SCREEN_PDF.gap;
+  const caption = 6;
+  const rowGap = 3;
+  return `
+@page { size: ${width}mm ${height}mm; margin: ${margin}mm; }
 * { box-sizing: border-box; }
 html, body { margin: 0; background: #fff; color: #111; }
-body { font: 11pt/1.45 -apple-system, "Helvetica Neue", Arial, sans-serif; }
-.intro { font-size: 8.5pt; color: #555; white-space: pre-wrap; margin-bottom: 4mm; }
-section { break-before: page; }
-section:first-of-type { break-before: auto; }
-h2 { font-size: 12pt; margin: 0 0 3mm; }
-img { display: block; max-width: 100%; max-height: 150mm; margin: 0 auto 3mm; object-fit: contain; border: 0.3mm solid #ddd; }
-.detail { font-size: 8.5pt; color: #555; margin-bottom: 2mm; white-space: pre-wrap; }
-.text { white-space: pre-wrap; overflow-wrap: anywhere; }
-</style></head><body>${block("intro", doc.intro)}${sections.join("")}</body></html>`;
+body { font: 10pt/1.42 -apple-system, "Helvetica Neue", Arial, sans-serif; }
+section { break-before: page; display: flow-root; }
+section.first { break-before: auto; }
+.shot { float: left; display: block; max-width: ${pictureW}mm; max-height: ${bodyH}mm; margin: 0 ${SCREEN_PDF.gap}mm 2mm 0; border: 0.25mm solid #c8c8cc; }
+.missing { width: ${pictureW}mm; height: ${bodyH / 2}mm; display: flex; align-items: center; justify-content: center; color: #8e8e93; background: #f2f2f7; }
+.intro { font-size: 7.5pt; line-height: 1.35; color: #555; white-space: pre-wrap; overflow-wrap: anywhere; margin: 0 0 3mm; padding-bottom: 2mm; border-bottom: 0.25mm solid #e5e5ea; }
+h2, h3 { font-size: 10.5pt; margin: 0 0 1.5mm; break-after: avoid; }
+h3 { margin-top: 3mm; color: #333; }
+.text { white-space: pre-wrap; overflow-wrap: anywhere; orphans: 2; widows: 2; }
+.disc { display: inline-block; min-width: 1.5em; height: 1.5em; padding: 0 0.3em; border-radius: 0.75em; font-size: 0.72em; line-height: 1.5em; font-weight: 700; text-align: center; vertical-align: 0.1em; box-shadow: 0 0 0 0.2mm rgba(0, 0, 0, 0.3); }
+.end { font-size: 0.72em; font-weight: 700; color: #555; border-bottom: 0.6mm solid; vertical-align: 0.1em; }
+.click { font-size: 0.85em; }
+.grid { display: grid; grid-template-columns: 1fr 1fr; gap: ${rowGap}mm ${SCREEN_PDF.gap}mm; height: ${bodyH}mm; }
+.grid figure { margin: 0; display: flex; flex-direction: column; align-items: center; min-height: 0; }
+.grid figcaption { font-size: 8pt; font-weight: 600; color: #333; height: ${caption}mm; line-height: ${caption}mm; align-self: flex-start; }
+.grid .shot { float: none; margin: 0; max-width: 100%; }
+.grid.rows1 .shot { max-height: ${bodyH - caption}mm; }
+.grid.rows2 .shot { max-height: ${(bodyH - rowGap) / 2 - caption}mm; }
+.grid .missing { width: 100%; height: 100%; }
+`;
+}
+
+/** The document as one HTML page, for printToPDF. */
+function screenPdfHtml(doc, pathToFileURL = require("node:url").pathToFileURL) {
+  const text = (parts) => (parts.length ? `<div class="text">${partsHtml(parts)}</div>` : "");
+  const intro = doc.intro.length ? `<div class="intro">${partsHtml(doc.intro)}</div>` : "";
+  const after = doc.after.length
+    ? `<div class="after">${doc.pages.length ? `<h3>${escapeHtml(SCREEN_PDF.afterLastShotTitle)}</h3>` : ""}${text(doc.after)}</div>`
+    : "";
+  const layout = screenPdfLayout(doc.pages);
+  const blocks = layout.map((block, i) => {
+    const first = i === 0 ? " first" : "";
+    if (block.kind === "grid") {
+      const rows = block.pages.length > 2 ? "rows2" : "rows1";
+      const figures = block.pages.map((page) => (
+        `<figure><figcaption>${escapeHtml(page.title)}</figcaption>${imageHtml(page, pathToFileURL)}</figure>`
+      ));
+      return `<section class="grid ${rows}${first}">${figures.join("")}</section>`;
+    }
+    const { page } = block;
+    // What came after the last screenshot follows its words, beside the
+    // picture while there is room.
+    const tail = i === layout.length - 1 ? after : "";
+    return `<section class="page${first}">${imageHtml(page, pathToFileURL)}${i === 0 ? intro : ""}` +
+      `<h2>${escapeHtml(page.title)}</h2>${text(page.text)}${tail}</section>`;
+  });
+  // No screenshot at all: the head opens the document on its own; after a
+  // grid, what came after starts the next page.
+  const head = doc.pages.length ? "" : intro;
+  const last = layout[layout.length - 1];
+  const trailing = !last || last.kind === "grid" ? after : "";
+  return `<!doctype html><html lang="ru"><head><meta charset="utf-8"><style>${screenPdfCss()}</style></head>` +
+    `<body>${head}${blocks.join("")}${trailing}</body></html>`;
 }
 
 /**
@@ -154,8 +311,9 @@ function createScreenPdfRenderer(deps) {
     }
     win = new BrowserWindow({
       show: false,
-      width: 794,
-      height: 1123,
+      // The page at 96 dpi.
+      width: Math.round((SCREEN_PDF.page.width / 25.4) * 96),
+      height: Math.round((SCREEN_PDF.page.height / 25.4) * 96),
       webPreferences: {
         partition: "screen-pdf",
         sandbox: true,
@@ -202,6 +360,7 @@ module.exports = {
   SCREEN_PDF,
   validateScreenDocument,
   screenPdfHtml,
+  screenPdfLayout,
   screenPdfFileName,
   createScreenPdfRenderer,
 };

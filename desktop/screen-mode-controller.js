@@ -146,6 +146,9 @@ const JPEG_DATA_URL_PREFIX = "data:image/jpeg;base64,";
 // The helper reads the window list in a few milliseconds; a shot does not
 // wait longer than this for it before falling back to the display.
 const FRONT_WINDOW_TIMEOUT_MS = 400;
+// The helper takes an image in tens of milliseconds (one ScreenCaptureKit
+// call); past this bound the shot stops waiting and screencapture takes it.
+const CAPTURE_TIMEOUT_MS = 1500;
 
 /**
  * Every warning the controller raises through `deps.onWarning`. Main shows
@@ -520,7 +523,8 @@ function paletteSize(colorCount, toolCount) {
  *   its own way)
  * @param {() => void} [deps.showCapsule]  show that prepared capsule, now
  * @param {() => string} [deps.screenCaptureAccess]  macOS media access status for "screen"
- * @param {(bounds: object, outFile: string) => Promise<void>} [deps.captureRegion]  replaces screencapture (tests)
+ * @param {(bounds: object, outFile: string) => Promise<void>} [deps.captureRegion]  replaces the whole
+ *   capture — the helper's and screencapture's (tests)
  * @param {string} [deps.platform]  replaces process.platform (tests)
  */
 function createScreenModeController(deps) {
@@ -1188,8 +1192,8 @@ function createScreenModeController(deps) {
       logPress(`[screen-mode] press outcome=${msg.outcome} clicks=${msg.clicks} drags=${msg.drags} echoes=${msg.echoes ?? 0} by=${msg.by ?? "?"}`);
       return;
     }
-    if (t === "front-window") {
-      answerFrontWindow(msg);
+    if (t === "front-window" || t === "capture") {
+      answerHelperRequest(msg);
       return;
     }
     if (t === "hands-free") {
@@ -1229,49 +1233,130 @@ function createScreenModeController(deps) {
     }
   }
 
+  // ── requests the helper answers ───────────────────────────────────────
+  // A request carries an id and its answer the same id (main.swift's
+  // protocol). An answer that does not come within the request's bound
+  // settles it with null and is dropped when it comes later — after
+  // `onLate`, if the request named one, has seen it.
+  const helperRequests = new Map(); // id -> settle(answer | null)
+  const lateAnswers = new Map(); // id -> onLate(answer | null)
+  let nextHelperRequest = 1;
+
+  function askHelper(fields, timeoutMs, onLate = null) {
+    if (!helper) return Promise.resolve(null);
+    const id = nextHelperRequest++;
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        if (!helperRequests.delete(id)) return;
+        log(`[screen-mode] helper ${fields.cmd}: no answer within ${timeoutMs} ms`);
+        if (onLate) lateAnswers.set(id, onLate);
+        resolve(null);
+      }, timeoutMs);
+      timer.unref?.();
+      helperRequests.set(id, (answer) => {
+        clearTimeout(timer);
+        resolve(answer);
+      });
+      sendHelper({ ...fields, id });
+    });
+  }
+
+  function answerHelperRequest(msg) {
+    const id = Number(msg.id);
+    const settle = helperRequests.get(id);
+    if (settle) {
+      helperRequests.delete(id);
+      settle(msg);
+      return;
+    }
+    const late = lateAnswers.get(id);
+    if (late) {
+      lateAnswers.delete(id);
+      late(msg);
+    }
+  }
+
+  function dropHelperRequests() {
+    for (const settle of helperRequests.values()) settle(null);
+    helperRequests.clear();
+    for (const late of lateAnswers.values()) late(null);
+    lateAnswers.clear();
+  }
+
   // ── the front window ──────────────────────────────────────────────────
   // Asked of the helper (FrontWindow.swift: the frontmost ordinary window
   // not owned by Transcriptor) when a shot begins. A helper that does not
   // answer in time means "no front window": the shot is the display.
-  const frontWindowRequests = new Map(); // id -> resolve
-  let nextFrontWindowRequest = 1;
-
-  function queryFrontWindow() {
-    if (!helper) return Promise.resolve(null);
-    const id = nextFrontWindowRequest++;
-    return new Promise((resolve) => {
-      const timer = setTimeout(() => {
-        if (!frontWindowRequests.delete(id)) return;
-        log(`[screen-mode] front window: no answer within ${FRONT_WINDOW_TIMEOUT_MS} ms`);
-        resolve(null);
-      }, FRONT_WINDOW_TIMEOUT_MS);
-      timer.unref?.();
-      frontWindowRequests.set(id, (bounds) => {
-        clearTimeout(timer);
-        resolve(bounds);
-      });
-      sendHelper({ cmd: "front-window", id, exclude: [process.pid], minSide: SCREEN_MODE.minWindowSide });
-    });
-  }
-
-  function answerFrontWindow(msg) {
-    const id = Number(msg.id);
-    const resolve = frontWindowRequests.get(id);
-    if (!resolve) return;
-    frontWindowRequests.delete(id);
+  async function queryFrontWindow() {
+    const msg = await askHelper(
+      { cmd: "front-window", exclude: [process.pid], minSide: SCREEN_MODE.minWindowSide },
+      FRONT_WINDOW_TIMEOUT_MS,
+    );
+    if (!msg) return null;
     const [x, y, width, height] = [msg.x, msg.y, msg.w, msg.h].map(Number);
     const found = [x, y, width, height].every(Number.isFinite) && width > 0 && height > 0;
-    resolve(found ? { x, y, width, height } : null);
-  }
-
-  function dropFrontWindowRequests() {
-    for (const resolve of frontWindowRequests.values()) resolve(null);
-    frontWindowRequests.clear();
+    return found ? { x, y, width, height } : null;
   }
 
   // ── capture ───────────────────────────────────────────────────────────
-  function captureRegion(bounds, outFile) {
-    if (typeof deps.captureRegion === "function") return deps.captureRegion(bounds, outFile);
+  // The helper takes the image (Capture.swift: ScreenCaptureKit, its
+  // display list fetched ahead of the first shot): the pixels of the moment
+  // the shot was asked for, with no process to start. Whatever it cannot
+  // do — no helper, no answer in time, a failure it names — screencapture
+  // does, as it did for every shot before.
+  //
+  // The helper writes beside the image (`.part`) and the image takes that
+  // name only on its "ok": an answer that comes after the fallback has
+  // written the image must not replace it (by then, perhaps, with the
+  // strokes painted into it). A late file is removed when its answer comes.
+  async function captureRegion(bounds, outFile, displayId) {
+    if (typeof deps.captureRegion === "function") {
+      await deps.captureRegion(bounds, outFile);
+      return { via: "injected" };
+    }
+    const native = await captureWithHelper(bounds, outFile, displayId);
+    if (native.ok) return { via: "helper", ms: native.ms };
+    log(`[screen-mode] native capture failed (${native.reason}); screencapture takes the image`);
+    await captureWithScreencapture(bounds, outFile);
+    return { via: "screencapture" };
+  }
+
+  async function captureWithHelper(bounds, outFile, displayId) {
+    if (!helper) return { ok: false, reason: "no-helper" };
+    const part = `${outFile}.part`;
+    const removePart = () => { try { fs.rmSync(part, { force: true }); } catch { } };
+    const msg = await askHelper(
+      {
+        cmd: "capture",
+        x: bounds.x,
+        y: bounds.y,
+        w: bounds.width,
+        h: bounds.height,
+        display: Number(displayId) || 0,
+        owner: process.pid,
+        out: part,
+      },
+      CAPTURE_TIMEOUT_MS,
+      removePart,
+    );
+    if (!msg) {
+      removePart();
+      return { ok: false, reason: "no-answer" };
+    }
+    if (msg.ok !== true) {
+      removePart();
+      return { ok: false, reason: String(msg.reason || "unknown") };
+    }
+    try {
+      fs.renameSync(part, outFile);
+    } catch (e) {
+      removePart();
+      return { ok: false, reason: `no-file:${e?.code || "error"}` };
+    }
+    return { ok: true, ms: Number(msg.ms) };
+  }
+
+  function captureWithScreencapture(bounds, outFile) {
     return new Promise((resolve, reject) => {
       const region = `${bounds.x},${bounds.y},${bounds.width},${bounds.height}`;
       childProcess.execFile(
@@ -1343,13 +1428,17 @@ function createScreenModeController(deps) {
       return { ...target, display, file: path.join(session.dir, shotFileName(index, ordinal, plan.length)) };
     });
     const failures = [];
+    const vias = new Set();
+    let nativeMs = 0;
     const raw = await Promise.all(targets.map(async (target) => {
       if (!target.display) {
         failures.push(`display ${target.displayId} is gone`);
         return false;
       }
       try {
-        await captureRegion(target.region, target.file);
+        const how = await captureRegion(target.region, target.file, target.displayId);
+        vias.add(how.via);
+        if (Number.isFinite(how.ms)) nativeMs = Math.max(nativeMs, how.ms);
         return true;
       } catch (e) {
         failures.push(`display ${target.displayId}: ${e?.message || e}`);
@@ -1359,16 +1448,20 @@ function createScreenModeController(deps) {
     }));
     const captureMs = Date.now() - captureStarted;
     const grabbed = targets.filter((_, i) => raw[i]);
-    // 2. the captured strokes leave the screen, now;
+    // 2. the captured strokes leave the screen, now, and the flash says
+    //    so in the same instant (each overlay runs the two in order; the
+    //    flash does not wait for every overlay to have detached);
     const grabbedIds = grabbed.flatMap((target) => target.strokeIds);
+    let detached = null;
     if (grabbedIds.length) {
       offScreen = new Set(grabbedIds);
       sendControls();
-      await Promise.all([...overlays.values()].map((entry) => overlayCall(entry, `window.__detach(${JSON.stringify(grabbedIds)})`)));
+      detached = Promise.all([...overlays.values()].map((entry) => overlayCall(entry, `window.__detach(${JSON.stringify(grabbedIds)})`)));
     }
     if (grabbed.length) {
       for (const entry of overlays.values()) overlayCall(entry, "window.__flash()");
     }
+    if (detached) await detached;
     // 3. and are painted, with their numbers, into the images that hold
     //    them; the agent's cheap copies are cut from those images: the
     //    preview of the first image, a close-up per stroke.
@@ -1461,6 +1554,7 @@ function createScreenModeController(deps) {
     if (grabbed.length) {
       log(
         `[screen-mode] shot captured (${reason}) displays=${grabbed.length} area=${area} capture_ms=${captureMs} ` +
+        `via=${[...vias].sort().join("+")}${vias.has("helper") ? ` native_ms=${nativeMs}` : ""} ` +
         `strokes_off=${grabbedIds.length} compose_ms=${Date.now() - composeStarted}`,
       );
     }
@@ -1626,13 +1720,16 @@ function createScreenModeController(deps) {
       deps.onWarning(SCREEN_MODE_WARNING.SCREEN_RECORDING);
     }
     refreshLayout();
+    // The helper fetches its display list now, with the surfaces up, so
+    // the first shot is one capture call (Capture.swift).
+    sendHelper({ cmd: "capture-warm" });
     writeEvents();
     log(`[screen-mode] started ${id} displays=${overlays.size} clicks=${session.recordClicks ? "on" : "off"}`);
     return { ok: true, outcome: SCREEN_START_OUTCOME.STARTED, id };
   }
 
   function teardown() {
-    dropFrontWindowRequests();
+    dropHelperRequests();
     unwatchDisplays();
     stopHelper();
     flushPressRepeats();
@@ -1714,7 +1811,26 @@ function createScreenModeController(deps) {
       return startFailed(id, e?.message || String(e));
     }
   });
-  const takeShot = (reason) => serialize(() => takeShotNow(reason));
+  // One press, one shot. A shot asked for while another is in flight —
+  // queued or being taken — is that shot: the press joins it and gets its
+  // result. Each press used to queue a shot of its own, so a user pressing
+  // again while a slow capture kept them waiting got a burst of shots and
+  // flashes once it came through (2026-12: 9 shots 0.15–1 s apart). The
+  // joined presses are logged once, when the shot settles.
+  let shotInFlight = null;
+  const takeShot = (reason) => {
+    if (shotInFlight) {
+      shotInFlight.joined += 1;
+      return shotInFlight.promise;
+    }
+    const flight = { joined: 0, promise: null };
+    shotInFlight = flight;
+    flight.promise = serialize(() => takeShotNow(reason)).finally(() => {
+      if (shotInFlight === flight) shotInFlight = null;
+      if (flight.joined) log(`[screen-mode] shot (${reason}): ${flight.joined} more press(es) during it joined it`);
+    });
+    return flight.promise;
+  };
   const finish = (opts) => serialize(() => finishNow(opts));
 
   return { isSupported, isActive, start, takeShot, finish, teardown, refreshLayout };

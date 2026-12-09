@@ -102,7 +102,7 @@ function pageContext(html, { width, height, hit }) {
 }
 
 // ── Electron fakes ─────────────────────────────────────────────────────
-function createWorld({ displays, helperReady = true, failLoad = () => false, hit = () => null, loadGate = () => null } = {}) {
+function createWorld({ displays, helperReady = true, failLoad = () => false, hit = () => null, loadGate = () => null, nativeCapture = false } = {}) {
   const world = {
     displays: displays || [{ id: 1, bounds: { x: 0, y: 0, width: 1000, height: 800 }, workArea: { x: 0, y: 25, width: 1000, height: 775 } }],
     windows: [],
@@ -112,6 +112,12 @@ function createWorld({ displays, helperReady = true, failLoad = () => false, hit
     active: [],
     captures: [],
     captureGate: null,
+    // With `nativeCapture` the controller's own capture runs: the helper
+    // answers `capture` per `helperCapture` ("ok" — writes the image to the
+    // path asked; "fail"; "silent"; or a function given the command), and
+    // screencapture is the fake `execFile` recorded here.
+    helperCapture: "ok",
+    screencaptures: [],
     capsuleShows: [],
   };
 
@@ -168,6 +174,13 @@ function createWorld({ displays, helperReady = true, failLoad = () => false, hit
   });
 
   const childProcess = {
+    execFile(file, args, opts, done) {
+      const outFile = args[args.length - 1];
+      world.screencaptures.push({ file, args });
+      const [width, height] = args[args.indexOf("-R") + 1].split(",").slice(2).map(Number);
+      fs.writeFileSync(outFile, JSON.stringify({ w: width * 2, h: height * 2, raw: true }));
+      setImmediate(() => done(null));
+    },
     spawn() {
       const child = new EventEmitter();
       child.stdin = {
@@ -184,6 +197,18 @@ function createWorld({ displays, helperReady = true, failLoad = () => false, hit
             const w = world.frontWindow;
             const answer = w ? { t: "front-window", id: cmd.id, x: w.x, y: w.y, w: w.width, h: w.height } : { t: "front-window", id: cmd.id };
             setImmediate(() => child.stdout.emit("data", `${JSON.stringify(answer)}\n`));
+          }
+          if (cmd && cmd.cmd === "capture") {
+            world.captures.push({ bounds: { x: cmd.x, y: cmd.y, width: cmd.w, height: cmd.h }, outFile: cmd.out, cmd });
+            const answer = (a) => setImmediate(() => child.stdout.emit("data", `${JSON.stringify({ t: "capture", id: cmd.id, ...a })}\n`));
+            if (typeof world.helperCapture === "function") {
+              world.helperCapture(cmd, answer);
+            } else if (world.helperCapture === "ok") {
+              fs.writeFileSync(cmd.out, JSON.stringify({ w: cmd.w * 2, h: cmd.h * 2, raw: true }));
+              answer({ ok: true, ms: 12 });
+            } else if (world.helperCapture === "fail") {
+              answer({ ok: false, ms: 3, reason: "capture-failed:SCStreamErrorDomain#-3801" });
+            }
           }
         },
         end() { this.destroyed = true; },
@@ -227,7 +252,7 @@ function createWorld({ displays, helperReady = true, failLoad = () => false, hit
       world.capsuleShows.push({ overlays: world.visibleOverlays(), palette: !!world.palette()?.isVisible() });
     },
     screenCaptureAccess: () => world.captureAccess || "granted",
-    captureRegion: async (bounds, outFile) => {
+    captureRegion: nativeCapture ? undefined : async (bounds, outFile) => {
       world.captures.push({ bounds, outFile });
       if (world.captureGate) await world.captureGate;
       if (world.captureFails && world.captureFails(bounds)) throw new Error("display asleep");
@@ -341,7 +366,113 @@ test("a shot is captured with its strokes still on the screen; they leave the mo
     const result = await shot;
     assert.equal(await overlay.webContents.executeJavaScript("window.__hasStrokes([1])"), false, "gone once it is taken");
     assert.equal(paintedMoveTos(result.files[0]).length, 1, "the image holds the stroke");
-    assert.ok(world.logs.some((l) => /shot captured \(capsule\) displays=1 area=display capture_ms=\d+ strokes_off=1 compose_ms=\d+/.test(l)));
+    assert.ok(world.logs.some((l) => /shot captured \(capsule\) displays=1 area=display capture_ms=\d+ via=injected strokes_off=1 compose_ms=\d+/.test(l)));
+  } finally {
+    world.cleanup();
+  }
+});
+
+test("presses during a shot in flight join it: one capture, one flash, one result, logged once", async () => {
+  const world = createWorld();
+  try {
+    await world.controller.start(ID);
+    drawStroke(world, [[100, 100], [200, 100]]);
+    await tick(30);
+    const flashes = () => world.overlays()[0].page.animations.filter((a) => a.id === "flash");
+    let release;
+    world.captureGate = new Promise((resolve) => { release = resolve; });
+    const first = world.controller.takeShot("hotkey");
+    await tick(5);
+    // The capture keeps the user waiting; they press again, three times,
+    // and once on the capsule.
+    const again = [
+      world.controller.takeShot("hotkey"),
+      world.controller.takeShot("hotkey"),
+      world.controller.takeShot("capsule"),
+      world.controller.takeShot("hotkey"),
+    ];
+    await tick(5);
+    assert.equal(world.captures.length, 1, "no second capture is queued");
+    release();
+    const results = await Promise.all([first, ...again]);
+    assert.equal(results[0].index, 1);
+    assert.ok(results.every((r) => r === results[0]), "every press gets the one shot's result");
+    assert.equal(world.captures.length, 1);
+    assert.equal(flashes().length, 1, "one flash");
+    const joined = world.logs.filter((l) => l.includes("during it joined it"));
+    assert.deepEqual(joined, ["[screen-mode] shot (hotkey): 4 more press(es) during it joined it"]);
+
+    // Once it has settled, the next press is a shot of its own.
+    world.captureGate = null;
+    drawStroke(world, [[300, 300], [400, 300]]);
+    await tick(30);
+    assert.equal((await world.controller.takeShot("hotkey")).index, 2);
+    assert.equal(world.captures.length, 2);
+    assert.equal(world.logs.filter((l) => l.includes("during it joined it")).length, 1, "a lone press logs no join");
+  } finally {
+    world.cleanup();
+  }
+});
+
+test("the helper takes the image: the rect, its display and the owner are asked for, at the moment of the press", async () => {
+  const world = createWorld({ nativeCapture: true });
+  try {
+    await world.controller.start(ID);
+    assert.ok(world.helper().stdin.written.some((l) => JSON.parse(l).cmd === "capture-warm"), "the display list is fetched ahead of the first shot");
+    drawStroke(world, [[100, 100], [200, 100]]);
+    await tick(30);
+    const result = await world.controller.takeShot("hotkey");
+    assert.equal(result.index, 1);
+    assert.equal(world.screencaptures.length, 0, "no screencapture process");
+    const { cmd } = world.captures[0];
+    assert.deepEqual({ x: cmd.x, y: cmd.y, w: cmd.w, h: cmd.h, display: cmd.display, owner: cmd.owner }, { x: 0, y: 0, w: 1000, h: 800, display: 1, owner: process.pid });
+    assert.equal(cmd.out, `${result.files[0]}.part`, "written beside the image, renamed on ok");
+    assert.equal(fs.existsSync(cmd.out), false);
+    assert.equal(paintedMoveTos(result.files[0]).length, 1, "the image holds the stroke");
+    assert.ok(world.logs.some((l) => / capture_ms=\d+ via=helper native_ms=12 /.test(l)));
+    assert.ok(world.logs.every((l) => !l.includes(world.staging)), "no file path in the log");
+  } finally {
+    world.cleanup();
+  }
+});
+
+test("a capture the helper cannot take falls back to screencapture", async () => {
+  const world = createWorld({ nativeCapture: true });
+  world.helperCapture = "fail";
+  try {
+    await world.controller.start(ID);
+    drawStroke(world, [[100, 100], [200, 100]]);
+    await tick(30);
+    const result = await world.controller.takeShot("hotkey");
+    assert.equal(result.index, 1);
+    assert.equal(world.screencaptures.length, 1);
+    assert.deepEqual(world.screencaptures[0].args, ["-x", "-t", "png", "-R", "0,0,1000,800", result.files[0]]);
+    assert.equal(paintedMoveTos(result.files[0]).length, 1);
+    assert.ok(world.logs.some((l) => l.includes("native capture failed (capture-failed:SCStreamErrorDomain#-3801); screencapture takes the image")));
+    assert.ok(world.logs.some((l) => / via=screencapture /.test(l)));
+  } finally {
+    world.cleanup();
+  }
+});
+
+test("a helper that does not answer in time is not waited for; its late file never replaces the shot", async () => {
+  const world = createWorld({ nativeCapture: true });
+  let late = null;
+  world.helperCapture = (cmd, answer) => { late = { cmd, answer }; };
+  try {
+    await world.controller.start(ID);
+    drawStroke(world, [[100, 100], [200, 100]]);
+    await tick(30);
+    const result = await world.controller.takeShot("hotkey");
+    assert.equal(world.screencaptures.length, 1, "screencapture took it");
+    assert.ok(world.logs.some((l) => /helper capture: no answer within \d+ ms/.test(l)));
+    const shotImage = fs.readFileSync(result.files[0], "utf8");
+    // The helper finishes after all: its file goes, the shot stays.
+    fs.writeFileSync(late.cmd.out, "late");
+    late.answer({ ok: true, ms: 2000 });
+    await tick(5);
+    assert.equal(fs.existsSync(late.cmd.out), false, "the late file is removed");
+    assert.equal(fs.readFileSync(result.files[0], "utf8"), shotImage, "the shot is untouched");
   } finally {
     world.cleanup();
   }
@@ -771,6 +902,7 @@ test("every stdout line main.swift documents is understood by the controller", a
     // An answer nobody asked for (a request that already timed out) is
     // dropped; the request/answer pair itself is driven by the window tests.
     "front-window": { line: { t: "front-window", id: 999 }, seen: () => true },
+    capture: { line: { t: "capture", id: 998, ok: true, ms: 5 }, seen: () => true },
     "hands-free": { line: { t: "hands-free", on: false }, seen: () => true },
     error: { line: { t: "error", code: "tap-unavailable" }, seen: (w) => w.logs.some((l) => l.includes("helper error tap-unavailable")) },
   };
@@ -785,7 +917,7 @@ test("every stdout line main.swift documents is understood by the controller", a
   };
   try {
     await world.controller.start(ID, { recordClicks: true });
-    for (const kind of ["ready", "start", "move", "end", "tap", "hover", "click", "press", "tap-disabled", "front-window", "hands-free", "error"]) {
+    for (const kind of ["ready", "start", "move", "end", "tap", "hover", "click", "press", "tap-disabled", "front-window", "capture", "hands-free", "error"]) {
       world.say(samples[kind].line);
       assert.ok(samples[kind].seen(world), `line ${kind} had no effect`);
     }
@@ -1022,7 +1154,7 @@ test("a helper that does not say where the front window is: the shot is the disp
     await world.controller.takeShot("hotkey");
     assert.ok(Date.now() - started < 2000);
     assert.deepEqual(world.captures.map((c) => c.bounds), [world.displays[0].bounds]);
-    assert.ok(world.logs.some((l) => /front window: no answer within \d+ ms/.test(l)));
+    assert.ok(world.logs.some((l) => /helper front-window: no answer within \d+ ms/.test(l)));
     const manifest = (await world.controller.finish({ id: ID })).manifest;
     assert.equal(manifest.events.find((e) => e.type === "shot").area, "display");
   } finally {

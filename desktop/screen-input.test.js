@@ -8,8 +8,8 @@
 //     switches off in the middle of a press.
 //   * Which window a screenshot captures (FrontWindow.swift), run through
 //     the window lists macOS hands it.
-//   * The whole helper (main.swift: the event tap and its protocol),
-//     type-checked with the rule, so a compile error or a CoreGraphics API
+//   * The whole helper (main.swift: the event tap and its protocol;
+//     Capture.swift: the screenshot), type-checked with the rule, so a compile error or a CoreGraphics API
 //     drift fails here instead of on a release day in build-native.sh.
 //
 // Both need swiftc, so they run on macOS with the Command Line Tools (CI's
@@ -32,6 +32,7 @@ const classifierSource = path.join(native, "screen-input", "PressClassifier.swif
 const helperSource = path.join(native, "screen-input", "main.swift");
 const frontWindowSource = path.join(native, "screen-input", "FrontWindow.swift");
 const handsFreeSource = path.join(native, "screen-input", "HandsFreeKey.swift");
+const captureSource = path.join(native, "screen-input", "Capture.swift");
 const sharedSource = path.join(native, "shared", "LineProtocol.swift");
 
 // Every case the Swift suite must run, by name. A case that disappears or
@@ -126,6 +127,6 @@ test("FrontWindow: the shot's window is the frontmost ordinary window that is no
 });
 
 test("the helper (event tap + protocol) compiles with the rule it ships", { skip }, () => {
-  const check = spawnSync("xcrun", ["swiftc", "-typecheck", sharedSource, classifierSource, handsFreeSource, frontWindowSource, helperSource], { encoding: "utf8" });
+  const check = spawnSync("xcrun", ["swiftc", "-typecheck", sharedSource, classifierSource, handsFreeSource, frontWindowSource, captureSource, helperSource], { encoding: "utf8" });
   assert.equal(check.status, 0, check.stderr);
 });

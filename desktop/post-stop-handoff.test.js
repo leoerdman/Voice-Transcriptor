@@ -100,9 +100,9 @@ test("a final screen transcript hands over its PDF document with its text", asyn
   const { slot, run } = rig();
   const document = {
     dir: "/rec/take.screens",
-    intro: "",
-    pages: [{ title: "Скрин 1", detail: "", image: "/rec/take.screens/shot-01.png", text: "раз" }],
-    after: "",
+    intro: [],
+    pages: [{ title: "Скрин 1", image: "/rec/take.screens/shot-01.png", text: [{ kind: "text", text: "раз" }] }],
+    after: [],
   };
   publish(slot, { final: true, text: "digest", document });
   const result = await run();
