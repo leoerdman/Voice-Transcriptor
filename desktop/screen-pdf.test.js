@@ -22,25 +22,26 @@ const DIR = "/rec/Screen Sessions/take.screens";
 const T = (text) => ({ kind: "text", text });
 const doc = (over = {}) => ({
   dir: DIR,
-  intro: [T("Диктовка с рисованием по экрану · 2 скрина\n"), { kind: "stroke", n: 1, color: "#8e8e93" }, T(" — штрих 1")],
+  intro: [T("Диктовка с рисованием по экрану · 2 скрина\n"), { kind: "stroke", n: 1, color: "#8e8e93", label: "1.1" }, T(" — начал рисовать")],
   pages: [
     {
-      title: "Скрин 1 · 00:00–00:05",
+      title: "Скрин 1 · 00:00–00:05 · Safari — Alerts",
       image: `${DIR}/shot-01-preview.jpg`,
-      text: [T("раз "), { kind: "stroke", n: 1, color: "#ffcc00" }, T(" два "), { kind: "strokeEnd", n: 1, color: "#ffcc00" }, T(" "), { kind: "click" }],
+      strokes: ["1.1 — жёлтая рамка, вверху слева, 5–25% × 8–18% · shot-01-n1.jpg"],
+      text: [T("раз "), { kind: "stroke", n: 1, color: "#ffcc00", label: "1.1" }, T(" два "), { kind: "strokeEnd", n: 1, color: "#ffcc00", label: "1.1" }, T(" "), { kind: "click" }],
     },
-    { title: "Скрин 2 · 00:05–00:09", image: "", text: [T("три")] },
+    { title: "Скрин 2 · 00:05–00:09", image: "", strokes: [], text: [T("три")] },
   ],
   after: [T("четыре")],
   ...over,
 });
-const page = (over = {}) => ({ title: "Скрин 1", image: "", text: [], ...over });
+const page = (over = {}) => ({ title: "Скрин 1", image: "", strokes: [], text: [], ...over });
 const withImage = (image) => doc({ pages: [page({ image })] });
 
 test("a well-formed document passes as it is", () => {
   assert.deepEqual(validateScreenDocument(doc()), doc());
   assert.deepEqual(validateScreenDocument(withImage(`${DIR}/shot-01.png`)).pages[0].image, `${DIR}/shot-01.png`);
-  // intro, after, image and text may be absent.
+  // intro, after, image, strokes and text may be absent.
   assert.deepEqual(
     validateScreenDocument({ dir: DIR, pages: [{ title: "Скрин 1" }] }),
     { dir: DIR, intro: [], pages: [page()], after: [] },
@@ -49,9 +50,9 @@ test("a well-formed document passes as it is", () => {
 
 test("parts are copied with their own keys only, colours lowercased", () => {
   const checked = validateScreenDocument(doc({
-    after: [{ kind: "stroke", n: 2, color: "#FF3B30", style: "x" }, { kind: "click", text: "<b>" }, { kind: "text", text: "a", color: "#000000" }],
+    after: [{ kind: "stroke", n: 2, color: "#FF3B30", style: "x" }, { kind: "strokeEnd", n: 2, color: "#ff3b30", label: "3.2" }, { kind: "click", text: "<b>" }, { kind: "text", text: "a", color: "#000000" }],
   }));
-  assert.deepEqual(checked.after, [{ kind: "stroke", n: 2, color: "#ff3b30" }, { kind: "click" }, T("a")]);
+  assert.deepEqual(checked.after, [{ kind: "stroke", n: 2, color: "#ff3b30" }, { kind: "strokeEnd", n: 2, color: "#ff3b30", label: "3.2" }, { kind: "click" }, T("a")]);
 });
 
 test("a part must be one of the known kinds, with a whole number and a #rrggbb colour", () => {
@@ -61,6 +62,9 @@ test("a part must be one of the known kinds, with a whole number and a #rrggbb c
     { kind: "strokeEnd", n: 1, color: "#ff3b30;background:url(x)" }, { kind: "stroke", n: 0, color: "#ff3b30" },
     { kind: "stroke", n: 1.5, color: "#ff3b30" }, { kind: "stroke", n: "1", color: "#ff3b30" },
     { kind: "stroke", n: SCREEN_PDF.maxStrokeNumber + 1, color: "#ff3b30" },
+    { kind: "stroke", n: 1, color: "#ff3b30", label: 1 }, { kind: "stroke", n: 1, color: "#ff3b30", label: "" },
+    { kind: "stroke", n: 1, color: "#ff3b30", label: "1.1.1" }, { kind: "stroke", n: 1, color: "#ff3b30", label: "<b>1</b>" },
+    { kind: "strokeEnd", n: 1, color: "#ff3b30", label: "12345.1" }, { kind: "stroke", n: 1, color: "#ff3b30", label: "1." },
   ]) {
     assert.equal(validateScreenDocument(doc({ after: [bad] })), null, JSON.stringify(bad));
   }
@@ -102,11 +106,28 @@ test("anything not of its shape, or too big, is refused", () => {
   assert.equal(validateScreenDocument(doc({ pages: [{ title: "x".repeat(SCREEN_PDF.maxLineChars + 1) }] })), null);
 });
 
+test("a page's stroke lines are strings, each a line long at most, a bounded number of them, counted in the total", () => {
+  assert.equal(validateScreenDocument(doc({ pages: [page({ strokes: "1.1 — рамка" })] })), null);
+  assert.equal(validateScreenDocument(doc({ pages: [page({ strokes: [5] })] })), null);
+  assert.equal(validateScreenDocument(doc({ pages: [page({ strokes: ["x".repeat(SCREEN_PDF.maxLineChars + 1)] })] })), null);
+  const many = Array.from({ length: SCREEN_PDF.maxStrokeLines + 1 }, (_, i) => `1.${i + 1} — рамка`);
+  assert.equal(validateScreenDocument(doc({ pages: [page({ strokes: many })] })), null);
+  assert.deepEqual(validateScreenDocument(doc({ pages: [page({ strokes: many.slice(1) })] })).pages[0].strokes, many.slice(1));
+  const line = "x".repeat(SCREEN_PDF.maxLineChars);
+  const lines = Array.from({ length: SCREEN_PDF.maxTextChars / SCREEN_PDF.maxLineChars / 2 }, () => line);
+  assert.equal(validateScreenDocument(doc({ intro: [], after: [], pages: [page({ strokes: lines }), page({ strokes: [...lines, "y"] })] })), null, "the lines count in the total");
+});
+
 test("the page escapes every string and draws the marks as themselves", () => {
   const html = screenPdfHtml(validateScreenDocument(doc({
     intro: [T("<script>alert(1)</script>")],
     pages: [
-      page({ title: "Скрин 1 <b>", image: `${DIR}/shot-01-preview.jpg`, text: [T("a & b "), { kind: "stroke", n: 3, color: "#ffcc00" }, T(" "), { kind: "strokeEnd", n: 3, color: "#0a84ff" }] }),
+      page({
+        title: "Скрин 1 <b>",
+        image: `${DIR}/shot-01-preview.jpg`,
+        strokes: ["1.3 — <i>рамка</i>", "1.4 — точка"],
+        text: [T("a & b "), { kind: "stroke", n: 3, color: "#ffcc00", label: "1.3" }, T(" "), { kind: "strokeEnd", n: 3, color: "#0a84ff", label: "1.3" }, T(" "), { kind: "stroke", n: 4, color: "#ff3b30" }],
+      }),
       page({ title: "Скрин 2", text: [T("\"quoted\" 'single'"), { kind: "click" }] }),
     ],
   })));
@@ -115,9 +136,14 @@ test("the page escapes every string and draws the marks as themselves", () => {
   assert.ok(html.includes("Скрин 1 &lt;b&gt;"));
   assert.ok(html.includes("a &amp; b"));
   assert.ok(html.includes("&quot;quoted&quot; &#39;single&#39;"));
-  // A disc in the stroke's colour, dark ink on yellow; the end underlined in its colour; real text.
-  assert.ok(html.includes('<span class="disc" style="background:#ffcc00;color:#111">3</span>'));
-  assert.ok(html.includes('<span class="end" style="border-bottom-color:#0a84ff">/3</span>'));
+  // A disc in the stroke's colour with its id (its number when it has none); the end underlined in its colour; real text.
+  assert.ok(html.includes('<span class="disc" style="background:#ffcc00">1.3</span>'));
+  assert.ok(html.includes('<span class="disc" style="background:#ff3b30">4</span>'));
+  assert.ok(html.includes('<span class="end" style="border-bottom-color:#0a84ff">/1.3</span>'));
+  // Black figures in a thin light ring inside a dark one, as on the picture.
+  assert.match(html, /\.disc \{[^}]*color: #000;[^}]*box-shadow: 0 0 0 0\.25mm #fff, 0 0 0 0\.5mm #1c1c1e;/);
+  // The stroke lines under the title, one per line, escaped.
+  assert.ok(html.includes('<h2>Скрин 1 &lt;b&gt;</h2><div class="strokes"><div>1.3 — &lt;i&gt;рамка&lt;/i&gt;</div><div>1.4 — точка</div></div><div class="text">'));
   assert.ok(html.includes('<span class="click">🖱</span>'));
   const imgs = html.match(/<img [^>]*>/g);
   assert.equal(imgs.length, 1);
@@ -135,7 +161,8 @@ test("16:9 landscape pages; the head opens the first page's column, what came af
   assert.ok(first.indexOf('class="intro"') < first.indexOf("<h2>"), "the head sits above the first title");
   assert.equal(second.includes('class="intro"'), false, "the head is said once");
   assert.ok(second.includes(`<h3>${SCREEN_PDF.afterLastShotTitle}</h3>`), "what came after joins the last page");
-  assert.equal(html.includes("Штрихи"), false);
+  assert.ok(first.includes('<div class="strokes"><div>1.1 — жёлтая рамка'));
+  assert.equal(second.includes('class="strokes"'), false, "no stroke list on a page without strokes");
 });
 
 test("no after part when nothing came after the last screenshot", () => {
@@ -149,8 +176,9 @@ test("screenshots with nothing said or drawn share a page, up to four; the first
   assert.deepEqual(kinds([quiet(1), quiet(2), quiet(3), quiet(4), quiet(5), quiet(6), said(7)]), ["shot", "grid4", "shot", "shot"], "a lone quiet one is a plain page");
   assert.deepEqual(kinds([said(1), quiet(2), quiet(3), said(4), quiet(5)]), ["shot", "grid2", "shot", "shot"]);
   assert.deepEqual(kinds([quiet(1), quiet(2), quiet(3), quiet(4), quiet(5), quiet(6), quiet(7)]), ["shot", "grid4", "grid2"]);
-  // A drawn mark makes a screenshot worth its own page even with no words.
+  // A drawn mark, or a stroke line, makes a screenshot worth its own page even with no words.
   assert.deepEqual(kinds([said(1), page({ text: [{ kind: "stroke", n: 1, color: "#ff3b30" }] })]), ["shot", "shot"]);
+  assert.deepEqual(kinds([said(1), page({ strokes: ["2.1 — рамка"] }), quiet(3), quiet(4)]), ["shot", "shot", "grid2"]);
   const html = screenPdfHtml(validateScreenDocument(doc({ pages: [said(1), quiet(2), quiet(3), quiet(4)], after: [T("конец")] })));
   assert.ok(html.includes('<section class="grid rows2">'));
   assert.equal(html.match(/<figure>/g).length, 3);

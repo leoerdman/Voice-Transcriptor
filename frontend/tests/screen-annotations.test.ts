@@ -39,12 +39,20 @@ const manifest = parseScreenManifest({
   ],
 })!;
 
-// ── Manifest v3 (desktop): numbered strokes with tool, shape, frame and
-//    crop; shots with a preview and the captured area; clicks. Three
-//    shots, the second with nothing drawn on it, and words after the last.
+/** "10.12.2026 04:51" in local time — the stamp the head carries. */
+function localStamp(epochMs: number): string {
+  const d = new Date(epochMs);
+  const two = (n: number) => String(n).padStart(2, "0");
+  return `${two(d.getDate())}.${two(d.getMonth() + 1)}.${d.getFullYear()} ${two(d.getHours())}:${two(d.getMinutes())}`;
+}
+
+// ── Manifest v4 (desktop): numbered strokes with tool, shape, frame and
+//    crop; shots with a preview, the captured area and the app and window
+//    in front; clicks. Three shots, the second (the whole screen) with
+//    nothing drawn on it, and words after the last.
 const DIR = "/rec/Screen Sessions/20261121-100000.screens";
 const fixtureRaw = {
-  version: 3,
+  version: 4,
   id: "screen-20261121-100000-000",
   dir: DIR,
   startedAt: START,
@@ -53,11 +61,11 @@ const fixtureRaw = {
   events: [
     { type: "stroke", at: START + 12_000, endedAt: START + 14_000, color: "#ffcc00", shot: 1, n: 1, tool: "rect", shape: "rect", box: { x: 5, y: 8, w: 20, h: 10 }, xPct: 15, yPct: 13, crop: `${DIR}/shot-01-n1.jpg` },
     { type: "stroke", at: START + 20_000, endedAt: START + 20_400, color: "#FF3B30", shot: 1, n: 2, tool: "pen", shape: "loop", box: { x: 60, y: 40, w: 10, h: 12 }, xPct: 65, yPct: 46, crop: `${DIR}/shot-01-n2.jpg` },
-    { type: "shot", at: START + 25_000, shot: 1, files: [`${DIR}/shot-01.png`], preview: `${DIR}/shot-01-preview.jpg`, area: "window", strokes: 2, reason: "hotkey" },
-    { type: "shot", at: START + 40_000, shot: 2, files: [`${DIR}/shot-02.png`], preview: `${DIR}/shot-02-preview.jpg`, area: "display", strokes: 0, reason: "capsule" },
+    { type: "shot", at: START + 25_000, shot: 1, files: [`${DIR}/shot-01.png`], preview: `${DIR}/shot-01-preview.jpg`, area: "window", app: "Safari", title: "Alerts", strokes: 2, reason: "hotkey" },
+    { type: "shot", at: START + 40_000, shot: 2, files: [`${DIR}/shot-02.png`], preview: `${DIR}/shot-02-preview.jpg`, area: "display", app: "Finder", title: "Загрузки", strokes: 0, reason: "capsule" },
     { type: "click", at: START + 45_000, shot: 3, xPct: 80, yPct: 50 },
     { type: "stroke", at: START + 50_000, endedAt: START + 52_000, color: "#123456", shot: 3, n: 1, tool: "rect", shape: "line", box: { x: 40, y: 85, w: 30, h: 0 }, xPct: 55, yPct: 85 },
-    { type: "shot", at: START + 60_000, shot: 3, files: [`${DIR}/shot-03.png`], area: "window", strokes: 1, reason: "hotkey" },
+    { type: "shot", at: START + 60_000, shot: 3, files: [`${DIR}/shot-03.png`], area: "window", app: "Safari", strokes: 1, reason: "hotkey" },
   ],
 };
 const fixture = parseScreenManifest(fixtureRaw)!;
@@ -66,29 +74,36 @@ const fixtureAnnotation = screenAnnotationFromManifest(fixture);
 const SPOKEN = "сейчас жёлтым обведу вот эту шапку она съехала а здесь всё нормально спасибо пока";
 const DURATION = { durationMs: 70_000 };
 
+/** How to read the text after the marks — the same words in the text's head and the document's. */
+const RULES_V2 = "N.K — штрих K на скрине N (на картинке K в кружке); " +
+  "x × y — границы штриха в % снятой области от левого верхнего угла; цвет смысла не несёт. " +
+  "Файлы: shot-NN.png — скрин, shot-NN-preview.jpg — уменьшенная копия, shot-NN-nK.jpg — вырезка штриха K.";
+const SUMMARY = `Диктовка с рисованием по экрану · ${localStamp(START)} · 3 скрина, 3 штриха, 1 клик · Safari, Finder`;
+
 const HEADER = [
-  `Диктовка с рисованием по экрану · 3 скрина · папка: ${DIR}`,
-  "Как читать: «### Скрин K» — снимок и сказанное с прошлого снимка до него; " +
-    "[✏️N …] — штрих N (на картинке тот же номер в кружке), стоит там, где начато рисование, [/N] — где отпущено; " +
-    "[🖱 клик …] — клик мышью (кольцо на картинке); цвет только различает штрихи; рамки — в % снятой области. " +
-    "Файлы: shot-NN.png — скрин, shot-NN-preview.jpg — уменьшенная копия, shot-NN-nK.jpg — вырезка штриха K (не у каждого).",
+  SUMMARY,
+  `Папка: ${DIR}`,
+  "Как читать: «### Скрин N» — где снято, штрихи N.K, потом сказанное с прошлого скрина до этого. " +
+    "[✏️N.K …] — начал рисовать, [/N.K] — отпустил, [🖱 клик …] — клик (кольцо на картинке); " + RULES_V2,
 ].join("\n");
 
 const EXPECTED = [
   HEADER,
   [
-    "### Скрин 1 · 00:00–00:25 · shot-01-preview.jpg",
-    "Штрихи: 1 — 5–25% × 8–18%; 2 — 60–70% × 40–52%",
-    "сейчас жёлтым [✏️1 жёлтый, вверху слева] обведу [/1] вот [✏️2 красный обвод, в центре] эту",
+    "### Скрин 1 · 00:00–00:25 · Safari — Alerts · shot-01-preview.jpg",
+    "1.1 — жёлтая рамка, вверху слева, 5–25% × 8–18% · shot-01-n1.jpg",
+    "1.2 — красная обводка, в центре, 60–70% × 40–52% · shot-01-n2.jpg",
+    "сейчас жёлтым [✏️1.1 жёлтая рамка] обведу [/1.1] вот [✏️1.2 красная обводка] эту",
   ].join("\n"),
   [
-    "### Скрин 2 · 00:25–00:40 · shot-02-preview.jpg · без пометок",
+    "### Скрин 2 · 00:25–00:40 · весь экран (впереди Finder — Загрузки) · shot-02-preview.jpg · без пометок",
     "шапку она съехала",
   ].join("\n"),
   [
-    "### Скрин 3 · 00:40–01:00 · shot-03.png",
-    "Штрихи: 1 — 40–70% × 85%",
-    "а [🖱 клик, справа] здесь [✏️1 линия, внизу по центру] всё нормально",
+    "### Скрин 3 · 00:40–01:00 · Safari · shot-03.png",
+    // A colour off the palette has no name: the shape alone.
+    "3.1 — линия, внизу по центру, 40–70% × 85%",
+    "а [🖱 клик, справа] здесь [✏️3.1 линия] всё нормально",
   ].join("\n"),
   [
     "### После последнего скрина",
@@ -128,11 +143,12 @@ describe("screen manifest", () => {
   });
 });
 
-describe("screen manifest v3", () => {
+describe("screen manifest v4", () => {
   it("reads strokes, shots and clicks in full", () => {
-    expect(fixture.version).toBe(3);
+    expect(fixture.version).toBe(4);
     expect(fixture.events[0]).toMatchObject({ n: 1, tool: "rect", shape: "rect", box: { x: 5, y: 8, w: 20, h: 10 }, endedAt: START + 14_000 });
-    expect(fixture.events[2]).toMatchObject({ preview: `${DIR}/shot-01-preview.jpg`, area: "window", strokes: 2 });
+    expect(fixture.events[2]).toMatchObject({ preview: `${DIR}/shot-01-preview.jpg`, area: "window", app: "Safari", title: "Alerts", strokes: 2 });
+    expect(fixture.events[6]).not.toHaveProperty("title");
     expect(fixture.events[4]).toEqual({ type: "click", at: START + 45_000, shot: 3, xPct: 80, yPct: 50 });
   });
 
@@ -143,7 +159,7 @@ describe("screen manifest v3", () => {
 });
 
 describe("the transcript of a screen take, one section per screenshot", () => {
-  it("header, then each shot's heading, frames and what was said up to it, then what was said after the last", () => {
+  it("header, then each shot's heading, stroke lines and what was said up to it, then what was said after the last", () => {
     expect(annotateTranscript(SPOKEN, fixtureAnnotation, DURATION)).toBe(EXPECTED);
   });
 
@@ -170,15 +186,38 @@ describe("the transcript of a screen take, one section per screenshot", () => {
     const blocks = out.split("\n\n");
     expect(blocks[0]).toBe(HEADER);
     expect(blocks[1]).toBe("[ Silence ]");
+    // Nothing was said at all: the silence says it, no section is flagged.
     expect(blocks[2]).toBe([
-      "### Скрин 1 · 00:00–00:25 · shot-01-preview.jpg",
-      "Штрихи: 1 — 5–25% × 8–18%; 2 — 60–70% × 40–52%",
-      "[✏️1 жёлтый, вверху слева]",
-      "[✏️2 красный обвод, в центре]",
+      "### Скрин 1 · 00:00–00:25 · Safari — Alerts · shot-01-preview.jpg",
+      "1.1 — жёлтая рамка, вверху слева, 5–25% × 8–18% · shot-01-n1.jpg",
+      "1.2 — красная обводка, в центре, 60–70% × 40–52% · shot-01-n2.jpg",
+      "[✏️1.1 жёлтая рамка]",
+      "[✏️1.2 красная обводка]",
     ].join("\n"));
-    expect(blocks[3]).toBe("### Скрин 2 · 00:25–00:40 · shot-02-preview.jpg · без пометок");
+    expect(blocks[3]).toBe("### Скрин 2 · 00:25–00:40 · весь экран (впереди Finder — Загрузки) · shot-02-preview.jpg · без пометок");
+    expect(out).not.toContain("ничего не сказано");
     expect(blocks.slice(2).join("\n")).not.toContain("[/");
     expect(out).not.toContain(AFTER_LAST_SHOT_HEADING);
+  });
+
+  it("a section no word fell in says «ничего не сказано» — in the text and the document alike", () => {
+    // All 14 words before the first shot: the other two sections are wordless.
+    const timings = { wordStartsMs: Array.from({ length: 14 }, (_, i) => i * 1_000) };
+    const out = annotateTranscript(SPOKEN, fixtureAnnotation, timings);
+    const headings = out.split("\n").filter((line) => line.startsWith("### "));
+    expect(headings).toEqual([
+      "### Скрин 1 · 00:00–00:25 · Safari — Alerts · shot-01-preview.jpg",
+      "### Скрин 2 · 00:25–00:40 · весь экран (впереди Finder — Загрузки) · shot-02-preview.jpg · без пометок · ничего не сказано",
+      // Marks are not words: its click and stroke stand, the flag still says nothing was said.
+      "### Скрин 3 · 00:40–01:00 · Safari · shot-03.png · ничего не сказано",
+    ]);
+    expect(out).toContain("### Скрин 3 · 00:40–01:00 · Safari · shot-03.png · ничего не сказано\n3.1 — линия, внизу по центру, 40–70% × 85%\n[🖱 клик, справа] [✏️3.1 линия]");
+    const doc = screenDocumentFromTranscript(SPOKEN, fixtureAnnotation, timings);
+    expect(doc.pages.map((p) => p.title)).toEqual([
+      "Скрин 1 · 00:00–00:25 · Safari — Alerts",
+      "Скрин 2 · 00:25–00:40 · весь экран (впереди Finder — Загрузки) · без пометок · ничего не сказано",
+      "Скрин 3 · 00:40–01:00 · Safari · ничего не сказано",
+    ]);
   });
 
   it("no after-the-last heading when nothing came after the last screenshot", () => {
@@ -199,7 +238,7 @@ describe("the transcript of a screen take, one section per screenshot", () => {
     })!;
     const out = annotateTranscript("раз два три четыре", screenAnnotationFromManifest(m, START), { durationMs: 10_000 });
     expect(out.split("\n\n").slice(1)).toEqual([
-      "### Скрин 1 · 00:00–00:05 · shot-01.png\nШтрихи: 1 — 50% × 50%\nраз два [✏️1 точка, в центре]",
+      "### Скрин 1 · 00:00–00:05 · shot-01.png\n1.1 — точка, в центре, 50% × 50%\nраз два [✏️1.1 точка]",
       `${AFTER_LAST_SHOT_HEADING}\nтри четыре`,
     ]);
   });
@@ -213,7 +252,7 @@ describe("the transcript of a screen take, one section per screenshot", () => {
     const m = parseScreenManifest({ version: 3, dir: "/d", events: [{ type: "click", at: START + 5_000 }] })!;
     const out = annotateTranscript("раз два три четыре", screenAnnotationFromManifest(m, START), { durationMs: 10_000 });
     const blocks = out.split("\n\n");
-    expect(blocks[0].split("\n")[0]).toBe("Диктовка с рисованием по экрану · без скринов · папка: /d");
+    expect(blocks[0].split("\n").slice(0, 2)).toEqual(["Диктовка с рисованием по экрану · без скринов, 1 клик", "Папка: /d"]);
     expect(blocks.slice(1)).toEqual(["раз два [🖱 клик] три четыре"]);
   });
 
@@ -236,28 +275,17 @@ describe("the transcript of a screen take, one section per screenshot", () => {
   });
 });
 
-/** "10.12.2026 04:51" in local time — the stamp the document's head carries. */
-function localStamp(epochMs: number): string {
-  const d = new Date(epochMs);
-  const two = (n: number) => String(n).padStart(2, "0");
-  return `${two(d.getDate())}.${two(d.getMonth() + 1)}.${d.getFullYear()} ${two(d.getHours())}:${two(d.getMinutes())}`;
-}
-
-const NEUTRAL = { n: 1, color: SCREEN_NEUTRAL_COLOR };
+const NEUTRAL = { n: 1, color: SCREEN_NEUTRAL_COLOR, label: "1.1" };
 const DOC_INTRO: ScreenTextPart[] = [
-  {
-    kind: "text",
-    text: `Диктовка с рисованием по экрану · 3 скрина · ${localStamp(START)}\n` +
-      `Папка: ${DIR} · shot-NN.png — скрин в полном размере, shot-NN-nK.jpg — вырезка штриха K\n`,
-  },
+  { kind: "text", text: `${SUMMARY}\nПапка: ${DIR}\n` },
   { kind: "stroke", ...NEUTRAL },
-  { kind: "text", text: " — штрих 1, начат здесь (на картинке — тот же номер в кружке того же цвета), " },
+  { kind: "text", text: " — начал рисовать, " },
   { kind: "strokeEnd", ...NEUTRAL },
-  { kind: "text", text: " — отпущен здесь; " },
+  { kind: "text", text: " — отпустил, " },
   { kind: "click" },
-  { kind: "text", text: " — клик мышью (кольцо на картинке)" },
+  { kind: "text", text: ` — клик (кольцо на картинке); ${RULES_V2}` },
 ];
-const YELLOW = { n: 1, color: "#ffcc00" };
+const YELLOW = { n: 1, color: "#ffcc00", label: "1.1" };
 
 describe("the document of a screen take, one page per screenshot", () => {
   it("cuts the transcript exactly as the text digest does, the marks as parts the PDF draws", () => {
@@ -267,8 +295,12 @@ describe("the document of a screen take, one page per screenshot", () => {
       intro: DOC_INTRO,
       pages: [
         {
-          title: "Скрин 1 · 00:00–00:25",
+          title: "Скрин 1 · 00:00–00:25 · Safari — Alerts",
           image: `${DIR}/shot-01-preview.jpg`,
+          strokes: [
+            "1.1 — жёлтая рамка, вверху слева, 5–25% × 8–18% · shot-01-n1.jpg",
+            "1.2 — красная обводка, в центре, 60–70% × 40–52% · shot-01-n2.jpg",
+          ],
           text: [
             { kind: "text", text: "сейчас жёлтым " },
             { kind: "stroke", ...YELLOW },
@@ -276,20 +308,26 @@ describe("the document of a screen take, one page per screenshot", () => {
             { kind: "strokeEnd", ...YELLOW },
             { kind: "text", text: " вот " },
             // The colour as drawn, lowercased.
-            { kind: "stroke", n: 2, color: "#ff3b30" },
+            { kind: "stroke", n: 2, color: "#ff3b30", label: "1.2" },
             { kind: "text", text: " эту" },
           ],
         },
-        { title: "Скрин 2 · 00:25–00:40", image: `${DIR}/shot-02-preview.jpg`, text: [{ kind: "text", text: "шапку она съехала" }] },
         {
-          title: "Скрин 3 · 00:40–01:00",
+          title: "Скрин 2 · 00:25–00:40 · весь экран (впереди Finder — Загрузки) · без пометок",
+          image: `${DIR}/shot-02-preview.jpg`,
+          strokes: [],
+          text: [{ kind: "text", text: "шапку она съехала" }],
+        },
+        {
+          title: "Скрин 3 · 00:40–01:00 · Safari",
           image: `${DIR}/shot-03.png`,
+          strokes: ["3.1 — линия, внизу по центру, 40–70% × 85%"],
           text: [
             { kind: "text", text: "а " },
             { kind: "click" },
             { kind: "text", text: " здесь " },
             // A colour off the palette has no name in the digest, but the disc is drawn in it.
-            { kind: "stroke", n: 1, color: "#123456" },
+            { kind: "stroke", n: 1, color: "#123456", label: "3.1" },
             { kind: "text", text: " всё нормально" },
           ],
         },
@@ -303,26 +341,26 @@ describe("the document of a screen take, one page per screenshot", () => {
     expect(annotateTranscript(SPOKEN, fixtureAnnotation, DURATION)).toBe(EXPECTED);
   });
 
-  it("drops what the picture shows: no frames, no places, no file names in the pages", () => {
+  it("the pages carry the digest's own stroke lines and titles, one source for both", () => {
     const doc = screenDocumentFromTranscript(SPOKEN, fixtureAnnotation, DURATION);
-    const words = JSON.stringify(doc.pages);
-    expect(words).not.toContain("Штрихи");
-    expect(words).not.toContain("вверху");
-    expect(words).not.toContain("[✏️");
-    expect(doc.pages.map((p) => Object.keys(p).sort())).toEqual(Array(3).fill(["image", "text", "title"]));
+    const digest = annotateTranscript(SPOKEN, fixtureAnnotation, DURATION);
+    for (const page of doc.pages) for (const line of page.strokes) expect(digest).toContain(`\n${line}\n`);
+    expect(JSON.stringify(doc.pages)).not.toContain("[✏️");
+    expect(doc.pages.map((p) => Object.keys(p).sort())).toEqual(Array(3).fill(["image", "strokes", "text", "title"]));
   });
 
   it("with nothing said: the stop's reason closes the intro, each page has its marks alone", () => {
     const doc = screenDocumentFromTranscript("", fixtureAnnotation, { ...DURATION, silence: "[ Silence ]" });
     expect(doc.intro).toEqual([
       ...DOC_INTRO.slice(0, -1),
-      { kind: "text", text: " — клик мышью (кольцо на картинке)\n[ Silence ]" },
+      { kind: "text", text: ` — клик (кольцо на картинке); ${RULES_V2}\n[ Silence ]` },
     ]);
     expect(doc.pages[0].text).toEqual([
       { kind: "stroke", ...YELLOW },
       { kind: "text", text: "\n" },
-      { kind: "stroke", n: 2, color: "#ff3b30" },
+      { kind: "stroke", n: 2, color: "#ff3b30", label: "1.2" },
     ]);
+    expect(doc.pages.map((p) => p.title).join("\n")).not.toContain("ничего не сказано");
     expect(doc.pages[1].text).toEqual([]);
     expect(doc.after).toEqual([]);
   });
@@ -336,14 +374,18 @@ describe("the document of a screen take, one page per screenshot", () => {
     const noClicks = parseScreenManifest({ ...fixtureRaw, events: fixtureRaw.events.filter((e) => e.type !== "click") })!;
     const intro = screenDocumentFromTranscript(SPOKEN, screenAnnotationFromManifest(noClicks), DURATION).intro;
     expect(intro.some((p) => p.kind === "click")).toBe(false);
-    expect(intro[intro.length - 1]).toEqual({ kind: "text", text: " — отпущен здесь" });
+    expect(intro[intro.length - 1]).toEqual({ kind: "text", text: ` — отпустил; ${RULES_V2}` });
     const v1 = parseScreenManifest({ dir: "/d", startedAt: START, events: [{ type: "shot", at: START + 1000, shot: 1, files: ["/d/shot-01.png"] }] })!;
     const v1Intro = screenDocumentFromTranscript("раз", screenAnnotationFromManifest(v1, START), { durationMs: 2000 }).intro;
     expect(v1Intro[0]).toEqual({
       kind: "text",
-      text: `Диктовка с рисованием по экрану · 1 скрин · ${localStamp(START)}\nПапка: /d · shot-NN.png — скрин в полном размере\n`,
+      text: `Диктовка с рисованием по экрану · ${localStamp(START)} · 1 скрин\nПапка: /d\n`,
     });
-    expect(v1Intro[2]).toEqual({ kind: "text", text: " — штрих 1 по порядку рисования на скрине, начат здесь, " });
+    expect(v1Intro[v1Intro.length - 1]).toEqual({
+      kind: "text",
+      text: " — отпустил; N.K — штрих K по порядку рисования на скрине N; центр — в % экрана от левого верхнего угла; " +
+        "цвет смысла не несёт. Файлы: shot-NN.png — скрин.",
+    });
   });
 
   it("a stroke with no colour of its own is drawn neutral", () => {
@@ -356,7 +398,7 @@ describe("the document of a screen take, one page per screenshot", () => {
       ],
     })!;
     const doc = screenDocumentFromTranscript("", screenAnnotationFromManifest(m, START), { durationMs: 3000 });
-    expect(doc.pages[0].text).toEqual([{ kind: "stroke", n: 1, color: SCREEN_NEUTRAL_COLOR }]);
+    expect(doc.pages[0].text).toEqual([{ kind: "stroke", n: 1, color: SCREEN_NEUTRAL_COLOR, label: "1.1" }]);
   });
 
   it("a hand-made annotation without a head or structured marks reads as its text", () => {
@@ -379,7 +421,9 @@ describe("the document of a screen take, one page per screenshot", () => {
     const doc = screenDocumentFromTranscript("раз", screenAnnotationFromManifest(m, START), { durationMs: 4000 });
     expect(doc.dir).toBe("/d");
     expect(doc.pages.map((p) => p.image)).toEqual(["", "/d/shot-02-preview.jpg", "/d/shot-03-display1.png"]);
-    expect(doc.pages[0].title).toBe("Скрин 1 · 00:00–00:01");
+    // "раз" fell after it: the unsaved shot's section is wordless.
+    expect(doc.pages[0].title).toBe("Скрин 1 · 00:00–00:01 · ничего не сказано");
+    expect(doc.pages[0].strokes).toEqual([]);
   });
 
   it("a take with no screenshot: no pages, the words go after", () => {
@@ -391,31 +435,54 @@ describe("the document of a screen take, one page per screenshot", () => {
 });
 
 describe("marks", () => {
-  it("a stroke names its number, colour, shape unless a rectangle, and place — no shot number, no time", () => {
+  it("a stroke names its id (shot.number), colour and shape — its place is its line's; a click its place", () => {
     expect(texts(fixtureAnnotation)).toEqual([
-      "[✏️1 жёлтый, вверху слева]",
-      "[✏️2 красный обвод, в центре]",
+      "[✏️1.1 жёлтая рамка]",
+      "[✏️1.2 красная обводка]",
       "[🖱 клик, справа]",
-      "[✏️1 линия, внизу по центру]",
+      "[✏️3.1 линия]",
+    ]);
+    expect(fixtureAnnotation.marks.map((m) => m.closeText)).toEqual(["[/1.1]", "[/1.2]", undefined, "[/3.1]"]);
+  });
+
+  it("the id tells apart strokes that share a number: one left on screen by a failed shot lands in time in another's section", () => {
+    // Shot 1 failed; its stroke stayed on the screen and became stroke 1 of
+    // shot 2 — drawn before shot 1, so in time it sits in shot 1's section.
+    const m = parseScreenManifest({
+      version: 4,
+      dir: "/d",
+      events: [
+        { type: "stroke", at: START + 1_000, endedAt: START + 1_500, shot: 2, n: 1, color: "#ff3b30", shape: "rect", box: { x: 0, y: 0, w: 10, h: 10 } },
+        { type: "shot", at: START + 2_000, shot: 1, files: [], strokes: 0 },
+        { type: "stroke", at: START + 3_000, shot: 2, n: 2, color: "#0a84ff", shape: "dot", box: { x: 90, y: 90, w: 0, h: 0 } },
+        { type: "shot", at: START + 4_000, shot: 2, files: ["/d/shot-02.png"], area: "window", app: "Notes", strokes: 2 },
+      ],
+    })!;
+    const out = annotateTranscript("раз два три четыре", screenAnnotationFromManifest(m, START), { durationMs: 4_000 });
+    expect(out.split("\n\n").slice(1)).toEqual([
+      "### Скрин 1 · 00:00–00:02 · не сохранён (нет доступа к записи экрана)\nраз [✏️2.1 красная рамка] два [/2.1]",
+      "### Скрин 2 · 00:02–00:04 · Notes · shot-02.png\n" +
+        "2.1 — красная рамка, вверху слева, 0–10% × 0–10%\n2.2 — синяя точка, внизу справа, 90% × 90%\n" +
+        "три [✏️2.2 синяя точка] четыре",
     ]);
   });
 
-  it("names every shape but the default rectangle, in the gender the shape word takes", () => {
+  it("names every shape in the gender the shape word takes", () => {
     const shapes = ["rect", "loop", "line", "curve", "dot"];
     const m = parseScreenManifest({
       version: 3,
       events: shapes.map((shape, i) => ({ type: "stroke", at: START + i, shot: 1, n: i + 1, color: "#34c759", shape, box: { x: 45, y: 45, w: 10, h: 10 } })),
     })!;
     expect(texts(screenAnnotationFromManifest(m, START))).toEqual([
-      "[✏️1 зелёный, в центре]",
-      "[✏️2 зелёный обвод, в центре]",
-      "[✏️3 зелёная линия, в центре]",
-      "[✏️4 зелёная кривая, в центре]",
-      "[✏️5 зелёная точка, в центре]",
+      "[✏️1.1 зелёная рамка]",
+      "[✏️1.2 зелёная обводка]",
+      "[✏️1.3 зелёная линия]",
+      "[✏️1.4 зелёная кривая]",
+      "[✏️1.5 зелёная точка]",
     ]);
   });
 
-  it("a rectangle in no palette colour reads as its place alone; with no place either, its number", () => {
+  it("a stroke in no palette colour reads as its shape; its line drops what the manifest does not say", () => {
     const m = parseScreenManifest({
       version: 3,
       events: [
@@ -423,12 +490,29 @@ describe("marks", () => {
         { type: "stroke", at: START + 1, shot: 1, n: 2, shape: "rect" },
       ],
     })!;
-    expect(texts(screenAnnotationFromManifest(m, START))).toEqual(["[✏️1 внизу справа]", "[✏️2]"]);
+    expect(texts(screenAnnotationFromManifest(m, START))).toEqual(["[✏️1.1 рамка]", "[✏️1.2 рамка]"]);
+    const withShot = parseScreenManifest({ ...m, events: [...m.events, { type: "shot", at: START + 2, shot: 1, files: ["/d/shot-01.png"] }] })!;
+    expect(screenAnnotationFromManifest(withShot, START).sections[0].strokes).toEqual([
+      "1.1 — рамка, внизу справа, 70–90% × 70–90%",
+      "1.2 — рамка",
+    ]);
+  });
+
+  it("a stroke no shot took is its number alone", () => {
+    const m = parseScreenManifest({ version: 4, events: [{ type: "stroke", at: START, endedAt: START + 5, shot: 0, n: 3, shape: "line" }] })!;
+    const mark = screenAnnotationFromManifest(m, START).marks[0];
+    expect([mark.text, mark.closeText, mark.part]).toEqual(["[✏️3 линия]", "[/3]", { kind: "stroke", n: 3, color: SCREEN_NEUTRAL_COLOR, label: "3" }]);
   });
 
   it("places a stroke by the centre of its frame, not its reported point", () => {
-    const m = parseScreenManifest({ version: 2, events: [{ type: "stroke", at: START, shot: 1, n: 1, shape: "loop", box: { x: 70, y: 70, w: 20, h: 20 }, xPct: 5, yPct: 5 }] })!;
-    expect(texts(screenAnnotationFromManifest(m, START))).toEqual(["[✏️1 обвод, внизу справа]"]);
+    const m = parseScreenManifest({
+      version: 2,
+      events: [
+        { type: "stroke", at: START, shot: 1, n: 1, shape: "loop", box: { x: 70, y: 70, w: 20, h: 20 }, xPct: 5, yPct: 5 },
+        { type: "shot", at: START + 1, shot: 1, files: ["/d/shot-01.png"] },
+      ],
+    })!;
+    expect(screenAnnotationFromManifest(m, START).sections[0].strokes).toEqual(["1.1 — обводка, внизу справа, 70–90% × 70–90%"]);
   });
 
   it("every stroke keeps its own mark: no merging of strokes that read the same", () => {
@@ -437,9 +521,9 @@ describe("marks", () => {
       events: [1, 2, 3].map((n) => ({ type: "stroke", at: START + 39_100 + n * 40, shot: 2, n, color: "#ff3b30", shape: "dot", box: { x: 40, y: 55, w: 0, h: 0 } })),
     })!;
     expect(texts(screenAnnotationFromManifest(m, START))).toEqual([
-      "[✏️1 красная точка, в центре]",
-      "[✏️2 красная точка, в центре]",
-      "[✏️3 красная точка, в центре]",
+      "[✏️2.1 красная точка]",
+      "[✏️2.2 красная точка]",
+      "[✏️2.3 красная точка]",
     ]);
   });
 
@@ -489,17 +573,58 @@ describe("header", () => {
     for (const form of Object.values(contract.fileNameForms) as string[]) expect(fixtureAnnotation.header).toContain(form);
   });
 
-  it("counts shots in Russian", () => {
-    const shots = (n: number) => parseScreenManifest({
+  it("counts shots, strokes and clicks in Russian; strokes and clicks only when there are any", () => {
+    const take = (shots: number, strokes = 0, clicks = 0) => parseScreenManifest({
+      version: 4,
       dir: "/d",
-      events: Array.from({ length: n }, (_, i) => ({ type: "shot", at: START + i, shot: i + 1, files: [`/d/shot-${i + 1}.png`] })),
+      events: [
+        ...Array.from({ length: strokes }, (_, i) => ({ type: "stroke", at: START + i, shot: 1, n: i + 1 })),
+        ...Array.from({ length: clicks }, (_, i) => ({ type: "click", at: START + i })),
+        ...Array.from({ length: shots }, (_, i) => ({ type: "shot", at: START + 100 + i, shot: i + 1, files: [`/d/shot-${i + 1}.png`] })),
+      ],
     })!;
-    const firstLine = (n: number) => screenAnnotationFromManifest(shots(n), START).header.split("\n")[0];
-    expect(firstLine(1)).toBe("Диктовка с рисованием по экрану · 1 скрин · папка: /d");
-    expect(firstLine(3)).toBe("Диктовка с рисованием по экрану · 3 скрина · папка: /d");
-    expect(firstLine(8)).toBe("Диктовка с рисованием по экрану · 8 скринов · папка: /d");
-    expect(firstLine(11)).toBe("Диктовка с рисованием по экрану · 11 скринов · папка: /d");
-    expect(firstLine(21)).toBe("Диктовка с рисованием по экрану · 21 скрин · папка: /d");
+    const counts = (shots: number, strokes = 0, clicks = 0) =>
+      screenAnnotationFromManifest(take(shots, strokes, clicks), START).header.split("\n")[0].replace("Диктовка с рисованием по экрану · ", "");
+    expect(counts(1)).toBe("1 скрин");
+    expect(counts(3)).toBe("3 скрина");
+    expect(counts(8)).toBe("8 скринов");
+    expect(counts(11)).toBe("11 скринов");
+    expect(counts(21)).toBe("21 скрин");
+    expect(counts(1, 1)).toBe("1 скрин, 1 штрих");
+    expect(counts(2, 3)).toBe("2 скрина, 3 штриха");
+    expect(counts(5, 5, 21)).toBe("5 скринов, 5 штрихов, 21 клик");
+    expect(counts(1, 12, 3)).toBe("1 скрин, 12 штрихов, 3 клика");
+    expect(counts(0, 0, 11)).toBe("без скринов, 11 кликов");
+  });
+
+  it("dates the take and names the apps in front, each once, in the order the shots met them", () => {
+    expect(fixtureAnnotation.header.split("\n")[0]).toBe(SUMMARY);
+    const m = parseScreenManifest({
+      version: 4,
+      startedAt: START,
+      events: [
+        { type: "shot", at: START + 1, shot: 1, files: ["/d/a.png"], area: "window", app: "Notes" },
+        { type: "shot", at: START + 2, shot: 2, files: ["/d/b.png"], area: "display" },
+        { type: "shot", at: START + 3, shot: 3, files: ["/d/c.png"], area: "display", app: "Safari", title: "Alerts" },
+        { type: "shot", at: START + 4, shot: 4, files: ["/d/d.png"], area: "window", app: "Notes", title: "Список" },
+      ],
+    })!;
+    const a = screenAnnotationFromManifest(m, START);
+    expect(a.header.split("\n")[0]).toBe(`Диктовка с рисованием по экрану · ${localStamp(START)} · 4 скрина · Notes, Safari`);
+    // No folder in the manifest: no folder line, the files by their full paths.
+    expect(a.header).not.toContain("Папка:");
+    expect(a.sections.map((x) => x.heading)).toEqual([
+      "### Скрин 1 · 00:00–00:00 · Notes · /d/a.png · без пометок",
+      "### Скрин 2 · 00:00–00:00 · весь экран · /d/b.png · без пометок",
+      "### Скрин 3 · 00:00–00:00 · весь экран (впереди Safari — Alerts) · /d/c.png · без пометок",
+      "### Скрин 4 · 00:00–00:00 · Notes — Список · /d/d.png · без пометок",
+    ]);
+    expect(a.sections.map((x) => x.title)).toEqual([
+      "Скрин 1 · 00:00–00:00 · Notes · без пометок",
+      "Скрин 2 · 00:00–00:00 · весь экран · без пометок",
+      "Скрин 3 · 00:00–00:00 · весь экран (впереди Safari — Alerts) · без пометок",
+      "Скрин 4 · 00:00–00:00 · Notes — Список · без пометок",
+    ]);
   });
 });
 
@@ -531,25 +656,25 @@ describe("manifest v1", () => {
 
   it("strokes are numbered by their order on the shot and read as «штрих» in their colour", () => {
     expect(texts(a)).toEqual([
-      "[✏️1 красный штрих, в центре]",
-      "[✏️2 красный штрих, вверху слева]",
-      "[✏️1 зелёный штрих, слева]",
+      "[✏️1.1 красный штрих]",
+      "[✏️1.2 красный штрих]",
+      "[✏️2.1 зелёный штрих]",
     ]);
   });
 
   it("the header does not promise numbers on the picture, previews or close-ups", () => {
-    expect(a.header).toContain(`3 скрина · папка: ${V1_DIR}`);
-    expect(a.header).toContain("штрих N по порядку рисования на скрине");
+    expect(a.header).toContain(`3 скрина, 3 штриха\nПапка: ${V1_DIR}`);
+    expect(a.header).toContain("N.K — штрих K по порядку рисования на скрине N");
     expect(a.header).not.toContain("в кружке");
     expect(a.header).not.toContain("preview");
-    expect(a.header).toContain("центры — в % экрана");
+    expect(a.header).toContain("центр — в % экрана");
   });
 
   it("each shot is a section with its file and its strokes' centres", () => {
-    expect(a.sections.map((s) => [s.heading, s.detail])).toEqual([
-      ["### Скрин 1 · 00:00–00:17 · shot-01.png", "Штрихи: 1 — центр 48%, 46%; 2 — центр 17%, 24%"],
-      ["### Скрин 2 · 00:17–00:44 · shot-02.png", "Штрихи: 1 — центр 5%, 38%"],
-      ["### Скрин 3 · 00:44–00:47 · shot-03.png · без пометок", ""],
+    expect(a.sections.map((s) => [s.heading, s.strokes])).toEqual([
+      ["### Скрин 1 · 00:00–00:17 · shot-01.png", ["1.1 — красный штрих, в центре, центр 48%, 46%", "1.2 — красный штрих, вверху слева, центр 17%, 24%"]],
+      ["### Скрин 2 · 00:17–00:44 · shot-02.png", ["2.1 — зелёный штрих, слева, центр 5%, 38%"]],
+      ["### Скрин 3 · 00:44–00:47 · shot-03.png · без пометок", []],
     ]);
   });
 
@@ -566,9 +691,9 @@ describe("manifest v1", () => {
     })!;
     const marks = screenAnnotationFromManifest(m, START).marks;
     expect(marks.map((x) => x.text)).toEqual([
-      "[✏️1 штрих, в центре]",
-      "[✏️2 штрих, справа]",
-      "[✏️3 штрих, в центре]",
+      "[✏️2.1 штрих]",
+      "[✏️2.2 штрих]",
+      "[✏️2.3 штрих]",
     ]);
     expect(marks[0].endMs).toBe(39_120 + 15 * 40);
   });
@@ -619,10 +744,27 @@ describe("contracts/screen-session.json", () => {
       const count = (type: string) => raw.events.filter((e: { type: string }) => e.type === type).length;
       expect(a.marks).toHaveLength(count("stroke") + count("click"));
       expect(a.sections).toHaveLength(count("shot"));
-      expect(a.header).toContain(`папка: ${raw.dir}`);
+      expect(a.header).toContain(`\nПапка: ${raw.dir}\n`);
       for (const mark of a.marks) expect(mark.text).not.toContain(raw.dir);
-      expect(a.sections[0].heading).toMatch(/^### Скрин 1 · 00:00–00:1\d · shot-01(-preview\.jpg|\.png)$/);
+      for (const line of a.sections.flatMap((s) => s.strokes)) expect(line).not.toContain(raw.dir);
+      expect(a.sections[0].heading).toMatch(/^### Скрин 1 · 00:00–00:1\d · (.+ · )?shot-01(-preview\.jpg|\.png)$/);
     }
+  });
+
+  it("the v4 example reads as the text an agent gets", () => {
+    const m = parseScreenManifest(contract.manifest)!;
+    expect(m.version).toBe(4);
+    const a = screenAnnotationFromManifest(m, contract.manifest.startedAt);
+    const out = annotateTranscript("вот эта кнопка не работает", a, { durationMs: 20_000 });
+    const blocks = out.split("\n\n");
+    expect(blocks[0].split("\n")[0]).toBe(
+      `Диктовка с рисованием по экрану · ${localStamp(contract.manifest.startedAt)} · 1 скрин, 1 штрих, 1 клик · Safari`,
+    );
+    expect(blocks[1].split("\n").slice(0, 2)).toEqual([
+      "### Скрин 1 · 00:00–00:15 · Safari — Alerts — Example · shot-01-preview.jpg",
+      "1.1 — красная рамка, вверху справа, 72–92% × 8–20% · shot-01-n1.jpg",
+    ]);
+    expect(out).toContain("[✏️1.1 красная рамка]");
   });
 });
 

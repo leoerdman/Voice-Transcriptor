@@ -8,32 +8,40 @@
  * of the result is usually an agent asked to fix what the user pointed
  * at, so the transcript is composed here as:
  *
- *   * a HEADER — what the text is, how many screenshots, the folder they
- *     are in (once: nothing repeats it), and one line on how to read the
- *     rest, which also states the file names once, by rule (their forms
- *     are contracts/screen-session.json `fileNameForms`);
- *   * one SECTION per screenshot, in time order — what was said since the
- *     previous screenshot belongs to this one:
+ *   * a HEADER — what the text is: when, how many screenshots, strokes and
+ *     clicks, which apps; the folder (once: nothing repeats it); and one
+ *     line on how to read the rest, which also states the file names once,
+ *     by rule (their forms are contracts/screen-session.json
+ *     `fileNameForms`);
+ *   * one SECTION per screenshot, in time order — first the facts (where
+ *     it was taken, what was drawn on it, where), then what was said since
+ *     the previous screenshot:
  *
- *       ### Скрин 7 · 01:04–02:47 · shot-07-preview.jpg
- *       Штрихи: 1 — 67–86% × 65–100%; 2 — 10–30% × 5–9%
- *       сейчас обведу [✏️1 жёлтый, вверху справа] вот эту кнопку [/1]
+ *       ### Скрин 7 · 01:04–02:47 · Safari — Alerts · shot-07-preview.jpg
+ *       7.1 — жёлтая рамка, вверху справа, 67–86% × 15–30% · shot-07-n1.jpg
+ *       7.2 — красная обводка, вверху слева, 10–30% × 5–9%
+ *       сейчас обведу [✏️7.1 жёлтая рамка] вот эту кнопку [/7.1]
  *       она съехала, и тут [🖱 клик, в центре] ничего не происходит
  *
- *     The heading names the shot's file (its preview when there is one,
- *     else the original) and says «без пометок» when nothing was drawn on
- *     it; the frames of its strokes follow on one line. A stroke's mark
- *     stands where the drawing began, mid-sentence if that is where it
- *     began; `[/N]` closes it where it was released, when at least one
- *     word was said while it was drawn. A mark names the stroke's number
- *     (the same number is drawn in a circle on the picture), its colour,
- *     its shape unless it is the default rectangle, and where it is;
+ *     The heading names the window (or the whole screen and the window in
+ *     front) and the shot's file (its preview when there is one, else the
+ *     original), and ends with its flags: «без пометок» when nothing was
+ *     drawn on it, «ничего не сказано» when the take has words but none
+ *     fell in this section. Each stroke has a line: its id, what it looked
+ *     like, where (in words and as its frame in %), its crop. A stroke's
+ *     id is N.K — stroke K (the number circled on the picture) of shot N:
+ *     numbers start at 1 on every shot, and a stroke left on the screen by
+ *     a failed shot is drawn in time inside ANOTHER shot's section, so the
+ *     shot number is what tells them apart. A stroke's mark stands where
+ *     the drawing began, mid-sentence if that is where it began; `[/N.K]`
+ *     closes it where it was released, when at least one word was said
+ *     while it was drawn;
  *   * what was said after the last screenshot, under its own heading.
  *
  * Manifest v1 has no stroke numbers, shapes or frames: a v1 stroke is
  * numbered by its order on the shot, reads as "штрих", and strokes that
  * read the same (one gesture torn into many one-point strokes) count
- * once. Clicks exist from v3 on.
+ * once. Clicks exist from v3 on; a shot names its app and window from v4.
  *
  * Placement. A mark's time is an offset into the audio (`at - startAt`,
  * where `startAt` is the renderer's recording clock — the first audio
@@ -96,6 +104,10 @@ export interface ScreenManifestEvent {
   /** v2 shot: absolute path of its reduced copy. */
   preview?: string;
   area?: "window" | "display";
+  /** v4 shot: the app in front when it was taken. */
+  app?: string;
+  /** v4 shot: the captured window's title (for a display shot, the window on top's). */
+  title?: string;
   /** Shot: how many strokes it carries, as the shell counted them (the
    *  stroke events say the same; the transcript reads those). */
   strokes?: number;
@@ -103,7 +115,7 @@ export interface ScreenManifestEvent {
 }
 
 export interface ScreenManifest {
-  /** Manifest schema version: 1 (no stroke numbers), 2, or 3 (clicks). */
+  /** Manifest schema version: 1 (no stroke numbers), 2, 3 (clicks), or 4 (a shot's app and window). */
   version: number;
   id: string;
   dir: string;
@@ -121,16 +133,18 @@ export interface ScreenManifest {
 
 /**
  * A piece of the screen take's document text: words, or a mark drawn as
- * itself — a stroke's numbered disc where its drawing began, its end where
- * it was released, a click. Colours are the stroke's, as `#rrggbb`.
+ * itself — a stroke's disc where its drawing began, its end where it was
+ * released, a click. Colours are the stroke's, as `#rrggbb`; `n` is the
+ * stroke's number on its picture and `label` its id, "2.1" (shot 2,
+ * stroke 1), what the disc shows.
  */
 export type ScreenTextPart =
   | { kind: "text"; text: string }
-  | { kind: "stroke" | "strokeEnd"; n: number; color: string }
+  | { kind: "stroke" | "strokeEnd"; n: number; color: string; label: string }
   | { kind: "click" };
 
 /** What a mark is, for the document; its close (a stroke's) is the same stroke's `strokeEnd`. */
-export type ScreenMarkPart = { kind: "stroke"; n: number; color: string } | { kind: "click" };
+export type ScreenMarkPart = { kind: "stroke"; n: number; color: string; label: string } | { kind: "click" };
 
 export interface ScreenMark {
   /** Offset into the recording's audio, ms. */
@@ -144,17 +158,22 @@ export interface ScreenMark {
   part?: ScreenMarkPart;
 }
 
-/** One screenshot's part of the transcript. */
+/**
+ * One screenshot's part of the transcript. Its heading and title carry
+ * what the manifest alone says; «ничего не сказано» depends on the cut
+ * and is added by the composers (`composedHeads`).
+ */
 export interface ScreenSection {
   /** Offset of the screenshot, ms: what was said up to it, since the
    *  previous one, is this section's text. */
   atMs: number;
-  /** "### Скрин 7 · 01:04–02:47 · shot-07-preview.jpg" */
+  /** "### Скрин 7 · 01:04–02:47 · Safari — Alerts · shot-07-preview.jpg" */
   heading: string;
-  /** The frames of its strokes on one line; "" with none. */
-  detail: string;
-  /** The heading without its file part, for a page of its own:
-   *  "Скрин 7 · 01:04–02:47". */
+  /** One line per stroke on it, in drawing order:
+   *  "7.1 — жёлтая рамка, вверху справа, 67–86% × 15–30% · shot-07-n1.jpg". */
+  strokes: string[];
+  /** The heading without "### " and its file part, for a page of its own:
+   *  "Скрин 7 · 01:04–02:47 · Safari — Alerts". */
   title: string;
   /** Absolute path of the picture to show (the preview, else the first
    *  original); "" when the screenshot was not saved. */
@@ -195,6 +214,9 @@ export interface TimedSegment {
 }
 
 const HEADER_TITLE = "Диктовка с рисованием по экрану";
+/** A section's flags, at the end of its heading and title. */
+const NO_MARKS = "без пометок";
+const NOTHING_SAID = "ничего не сказано";
 /** The heading of what was said after the last screenshot. */
 export const AFTER_LAST_SHOT_HEADING = "### После последнего скрина";
 const UNSAVED_SHOT = "не сохранён (нет доступа к записи экрана)";
@@ -224,14 +246,12 @@ export const SCREEN_COLOR_NAMES: Readonly<Record<string, { m: string; f: string 
 });
 
 /**
- * The words for a shape. The rectangle is the tool every take starts with
- * — the default — so its word is never written (`word: ""`): a rectangle
- * reads as its colour alone, «синий» (the colour keeps the rectangle's
- * gender).
+ * The words for a shape, each with the gender its colour takes: a stroke
+ * reads as its colour and shape, «красная рамка», «зелёная точка».
  */
 const SHAPE_WORDS: Readonly<Record<ScreenStrokeShape, { word: string; gender: "m" | "f" }>> = Object.freeze({
-  rect: { word: "", gender: "m" },
-  loop: { word: "обвод", gender: "m" },
+  rect: { word: "рамка", gender: "f" },
+  loop: { word: "обводка", gender: "f" },
   line: { word: "линия", gender: "f" },
   curve: { word: "кривая", gender: "f" },
   dot: { word: "точка", gender: "f" },
@@ -309,6 +329,10 @@ export function parseScreenManifest(raw: unknown): ScreenManifest | null {
       const preview = nonEmptyString(e.preview);
       if (preview) event.preview = preview;
       if (e.area === "window" || e.area === "display") event.area = e.area;
+      const app = nonEmptyString(e.app);
+      if (app) event.app = app;
+      const title = nonEmptyString(e.title);
+      if (title) event.title = title;
       const strokes = finite(e.strokes);
       if (strokes !== undefined) event.strokes = strokes;
       const reason = nonEmptyString(e.reason);
@@ -355,17 +379,21 @@ export function regionWords(xPct: number, yPct: number): string {
   ][row][col];
 }
 
-/** "8 скринов", "1 скрин", "3 скрина"; "без скринов" for none. */
-function shotCountWords(count: number): string {
-  if (count <= 0) return "без скринов";
+/** A count with its noun in the Russian form the number takes: forms for 1, 2–4 and 5+. */
+function countNoun(count: number, forms: readonly [one: string, few: string, many: string]): string {
   const mod10 = count % 10;
   const mod100 = count % 100;
   const word = mod10 === 1 && mod100 !== 11
-    ? "скрин"
+    ? forms[0]
     : mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)
-      ? "скрина"
-      : "скринов";
+      ? forms[1]
+      : forms[2];
   return `${count} ${word}`;
+}
+
+/** "8 скринов", "1 скрин", "3 скрина"; "без скринов" for none. */
+function shotCountWords(count: number): string {
+  return count > 0 ? countNoun(count, ["скрин", "скрина", "скринов"]) : "без скринов";
 }
 
 /** A stroke in reading order: its number on its shot and what it looked like. */
@@ -377,7 +405,7 @@ interface NumberedStroke {
   event: ScreenManifestEvent;
 }
 
-/** "жёлтый" (a rectangle), "красная линия", "обвод", "штрих" — colour only from the palette. */
+/** "жёлтая рамка", "красная линия", "обводка", "зелёный штрих" (v1) — colour only from the palette. */
 function strokeLook(e: ScreenManifestEvent): string {
   const shape = e.shape ? SHAPE_WORDS[e.shape] : UNKNOWN_SHAPE;
   const color = e.color ? SCREEN_COLOR_NAMES[e.color.trim().toLowerCase()] : undefined;
@@ -423,15 +451,24 @@ function numberedStrokes(manifest: ScreenManifest, origin: number): NumberedStro
   return out;
 }
 
-/** "[✏️3 синий, вверху по центру]" — no shot number: its section's heading says it. */
+/**
+ * A stroke's id: "2.1" — stroke 1 (the number circled on the picture) of
+ * shot 2. Numbers start at 1 on every shot, so the shot is part of the
+ * id; a stroke no shot took is its number alone.
+ */
+function strokeId(s: NumberedStroke): string {
+  return s.shot ? `${s.shot}.${s.n}` : String(s.n);
+}
+
+/** "[✏️2.1 красная рамка]" — where it is, its stroke line says. */
 function strokeMark(s: NumberedStroke): ScreenMark {
-  const centre = strokeCentre(s.event);
-  const words = [strokeLook(s.event), centre ? regionWords(centre.x, centre.y) : ""].filter(Boolean).join(", ");
+  const id = strokeId(s);
+  const look = strokeLook(s.event);
   return {
     atMs: s.atMs,
-    text: `[✏️${s.n}${words ? ` ${words}` : ""}]`,
-    ...(s.endMs !== undefined ? { endMs: s.endMs, closeText: `[/${s.n}]` } : {}),
-    part: { kind: "stroke", n: s.n, color: markColor(s.event.color) },
+    text: `[✏️${id}${look ? ` ${look}` : ""}]`,
+    ...(s.endMs !== undefined ? { endMs: s.endMs, closeText: `[/${id}]` } : {}),
+    part: { kind: "stroke", n: s.n, color: markColor(s.event.color), label: id },
   };
 }
 
@@ -462,7 +499,7 @@ function percentRange(from: number, size: number): string {
   return a === b ? `${a}` : `${a}–${b}`;
 }
 
-/** A stroke's frame for the section's «Штрихи:» line; "" when the manifest has no place. */
+/** A stroke's frame in %, for its line; "" when the manifest has no place. */
 function strokeFrame(e: ScreenManifestEvent): string {
   if (e.box) return `${percentRange(e.box.x, e.box.w)}% × ${percentRange(e.box.y, e.box.h)}%`;
   if (e.xPct !== undefined && e.yPct !== undefined) return `центр ${Math.round(e.xPct)}%, ${Math.round(e.yPct)}%`;
@@ -470,9 +507,35 @@ function strokeFrame(e: ScreenManifestEvent): string {
 }
 
 /**
- * A screenshot's section heading and «Штрихи:» line. The file named is
- * what to read: the preview (with any other display's original), else the
- * original(s); paths are relative to the folder the header names.
+ * A stroke's line in its section: id, look, place in words and as its
+ * frame, crop — "2.1 — красная рамка, вверху слева, 15–79% × 49–84% ·
+ * shot-02-n1.jpg"; v1: "1.1 — красный штрих, в центре, центр 48%, 46%".
+ */
+function strokeLine(s: NumberedStroke, dir: string): string {
+  const centre = strokeCentre(s.event);
+  const what = [strokeLook(s.event), centre ? regionWords(centre.x, centre.y) : "", strokeFrame(s.event)]
+    .filter(Boolean)
+    .join(", ");
+  const crop = s.event.crop ? ` · ${relativeTo(dir, s.event.crop)}` : "";
+  return `${strokeId(s)} — ${what}${crop}`;
+}
+
+/**
+ * Where a shot was taken: "Safari — Alerts" (a window: its app and
+ * title), "весь экран (впереди Safari — Alerts)" (a display and the window
+ * on top); "" when the manifest does not say (v1).
+ */
+function shotPlace(e: ScreenManifestEvent): string {
+  const front = [e.app, e.title].filter(Boolean).join(" — ");
+  if (e.area === "window") return front;
+  if (e.area === "display") return front ? `весь экран (впереди ${front})` : "весь экран";
+  return "";
+}
+
+/**
+ * A screenshot's section: heading, title and stroke lines. The file named
+ * is what to read: the preview (with any other display's original), else
+ * the original(s); paths are relative to the folder the header names.
  */
 function shotSection(
   manifest: ScreenManifest,
@@ -482,51 +545,94 @@ function shotSection(
   strokes: ReadonlyArray<NumberedStroke>,
 ): ScreenSection {
   const own = strokes.filter((s) => s.shot !== undefined && s.shot === event.shot);
-  const title = [`Скрин ${event.shot ?? ""}`, `${fmtOffset(spanStart)}–${fmtOffset(atMs)}`];
-  const parts = [`### ${title[0]}`, title[1]];
-  if (shotSaved(event)) {
-    const files = event.files || [];
-    const read = event.preview ? [event.preview, ...files.slice(1)] : files;
-    parts.push(read.map((f) => relativeTo(manifest.dir, f)).join(", "));
-    if (!own.length) parts.push("без пометок");
-  } else {
-    parts.push(UNSAVED_SHOT);
-  }
-  const frames = own
-    .map((s) => ({ n: s.n, frame: strokeFrame(s.event) }))
-    .filter((f) => f.frame)
-    .map((f) => `${f.n} — ${f.frame}`);
+  const saved = shotSaved(event);
+  const files = event.files || [];
+  const read = event.preview ? [event.preview, ...files.slice(1)] : files;
+  const file = saved ? read.map((f) => relativeTo(manifest.dir, f)).join(", ") : UNSAVED_SHOT;
+  const flags = saved && !own.length ? [NO_MARKS] : [];
+  const name = `Скрин ${event.shot ?? ""}`;
+  const span = `${fmtOffset(spanStart)}–${fmtOffset(atMs)}`;
+  const place = shotPlace(event);
   return {
     atMs,
-    heading: parts.join(" · "),
-    detail: frames.length ? `Штрихи: ${frames.join("; ")}` : "",
-    title: title.join(" · "),
-    image: shotSaved(event) ? event.preview || (event.files || [])[0] : "",
+    heading: [`### ${name}`, span, place, file, ...flags].filter(Boolean).join(" · "),
+    strokes: own.map((s) => strokeLine(s, manifest.dir)),
+    title: [name, span, place, ...flags].filter(Boolean).join(" · "),
+    image: saved ? event.preview || files[0] : "",
   };
 }
 
-/** NN/K forms of the contract, for the header's one statement of the file names. */
-function fileNamesRule(version: number): string {
-  if (version < 2) return `${FILE_NAME_FORMS.shot} — скрин`;
+/** NN/K forms of the contract, for the one statement of the file names. */
+function fileNamesRule(v2: boolean): string {
+  if (!v2) return `${FILE_NAME_FORMS.shot} — скрин`;
   return (
     `${FILE_NAME_FORMS.shot} — скрин, ${FILE_NAME_FORMS.preview} — уменьшенная копия, ` +
-    `${FILE_NAME_FORMS.crop} — вырезка штриха K (не у каждого)`
+    `${FILE_NAME_FORMS.crop} — вырезка штриха K`
   );
 }
 
-function header(manifest: ScreenManifest, shotCount: number, hasClicks: boolean): string {
-  const folder = manifest.dir ? ` · папка: ${manifest.dir}` : "";
-  const strokes = manifest.version >= 2
-    ? "[✏️N …] — штрих N (на картинке тот же номер в кружке), стоит там, где начато рисование, [/N] — где отпущено"
-    : "[✏️N …] — штрих N по порядку рисования на скрине, стоит там, где начато рисование, [/N] — где отпущено";
-  const clicks = hasClicks ? "; [🖱 клик …] — клик мышью (кольцо на картинке)" : "";
-  const frames = manifest.version >= 2 ? "рамки — в % снятой области" : "центры — в % экрана";
+/** What a stroke's mark and its close say, and a click's — the text's legend and the document's alike. */
+const STROKE_BEGUN = "начал рисовать";
+const STROKE_RELEASED = "отпустил";
+const CLICK_MEANING = "клик (кольцо на картинке)";
+
+/**
+ * The rules for reading ids, places and colours, after the marks':
+ * "N.K — штрих K на скрине N (на картинке K в кружке); …; цвет смысла не
+ * несёт. Файлы: …."
+ */
+function readingRules(v2: boolean): string {
+  const id = v2
+    ? "N.K — штрих K на скрине N (на картинке K в кружке)"
+    : "N.K — штрих K по порядку рисования на скрине N";
+  const place = v2
+    ? "x × y — границы штриха в % снятой области от левого верхнего угла"
+    : "центр — в % экрана от левого верхнего угла";
+  return `${id}; ${place}; цвет смысла не несёт. Файлы: ${fileNamesRule(v2)}.`;
+}
+
+/** What a take holds, counted and named, for the head's first line. */
+interface TakeCounts {
+  shots: number;
+  strokes: number;
+  clicks: number;
+}
+
+/**
+ * The head's first line: "Диктовка с рисованием по экрану · 10.12.2026
+ * 04:51 · 3 скрина, 3 штриха, 1 клик · Safari, Finder" — strokes and
+ * clicks only when there are any, the apps in front (each once, in the
+ * order the shots met them) only when the manifest names them.
+ */
+function takeSummary(manifest: ScreenManifest, counts: TakeCounts): string {
+  const what = [
+    shotCountWords(counts.shots),
+    counts.strokes ? countNoun(counts.strokes, ["штрих", "штриха", "штрихов"]) : "",
+    counts.clicks ? countNoun(counts.clicks, ["клик", "клика", "кликов"]) : "",
+  ].filter(Boolean).join(", ");
+  const apps = [...new Set(manifest.events.filter((e) => e.type === "shot" && e.app).map((e) => e.app))];
+  return [HEADER_TITLE, takeStamp(manifest.startedAt), what, apps.join(", ")].filter(Boolean).join(" · ");
+}
+
+/** "Папка: /rec/….screens"; "" for none. */
+function folderLine(dir: string): string {
+  return dir ? `Папка: ${dir}` : "";
+}
+
+/** The text's head: summary, folder, and how to read the rest. */
+function header(manifest: ScreenManifest, counts: TakeCounts): string {
+  const v2 = manifest.version >= 2;
+  const marks = [
+    `[✏️N.K …] — ${STROKE_BEGUN}`,
+    `[/N.K] — ${STROKE_RELEASED}`,
+    counts.clicks ? `[🖱 клик …] — ${CLICK_MEANING}` : "",
+  ].filter(Boolean).join(", ");
   return [
-    `${HEADER_TITLE} · ${shotCountWords(shotCount)}${folder}`,
-    "Как читать: «### Скрин K» — снимок и сказанное с прошлого снимка до него; " +
-      `${strokes}${clicks}; цвет только различает штрихи; ${frames}. ` +
-      `Файлы: ${fileNamesRule(manifest.version)}.`,
-  ].join("\n");
+    takeSummary(manifest, counts),
+    folderLine(manifest.dir),
+    "Как читать: «### Скрин N» — где снято, штрихи N.K, потом сказанное с прошлого скрина до этого. " +
+      `${marks}; ${readingRules(v2)}`,
+  ].filter(Boolean).join("\n");
 }
 
 /** "10.12.2026 04:51", local time; "" for no time. */
@@ -546,30 +652,24 @@ function pushText(parts: ScreenTextPart[], text: string): void {
 }
 
 /**
- * The document's head: one line on what the take is, one on where its
- * full-size files are, one legend drawn with the marks themselves.
+ * The document's head: the text head's summary and folder lines, then
+ * its legend with the marks drawn as themselves.
  */
-function documentIntro(manifest: ScreenManifest, shotCount: number, hasClicks: boolean): ScreenTextPart[] {
-  const v2 = manifest.version >= 2;
+function documentIntro(manifest: ScreenManifest, counts: TakeCounts): ScreenTextPart[] {
   const parts: ScreenTextPart[] = [];
-  pushText(parts, [HEADER_TITLE, shotCountWords(shotCount), takeStamp(manifest.startedAt)].filter(Boolean).join(" · "));
-  if (manifest.dir) {
-    const crops = v2 ? `, ${FILE_NAME_FORMS.crop} — вырезка штриха K` : "";
-    pushText(parts, `\nПапка: ${manifest.dir} · ${FILE_NAME_FORMS.shot} — скрин в полном размере${crops}`);
-  }
+  pushText(parts, [takeSummary(manifest, counts), folderLine(manifest.dir)].filter(Boolean).join("\n"));
   pushText(parts, "\n");
-  const sample = { n: 1, color: SCREEN_NEUTRAL_COLOR };
+  const sample = { n: 1, color: SCREEN_NEUTRAL_COLOR, label: "1.1" };
   parts.push({ kind: "stroke", ...sample });
-  pushText(parts, v2
-    ? " — штрих 1, начат здесь (на картинке — тот же номер в кружке того же цвета), "
-    : " — штрих 1 по порядку рисования на скрине, начат здесь, ");
+  pushText(parts, ` — ${STROKE_BEGUN}, `);
   parts.push({ kind: "strokeEnd", ...sample });
-  pushText(parts, " — отпущен здесь");
-  if (hasClicks) {
-    pushText(parts, "; ");
+  pushText(parts, ` — ${STROKE_RELEASED}`);
+  if (counts.clicks) {
+    pushText(parts, ", ");
     parts.push({ kind: "click" });
-    pushText(parts, " — клик мышью (кольцо на картинке)");
+    pushText(parts, ` — ${CLICK_MEANING}`);
   }
+  pushText(parts, `; ${readingRules(manifest.version >= 2)}`);
   return parts;
 }
 
@@ -597,12 +697,13 @@ export function screenAnnotationFromManifest(manifest: ScreenManifest, fallbackS
     sections.push(shotSection(manifest, event, spanStart, atMs, strokes));
     spanStart = atMs;
   }
+  const counts: TakeCounts = { shots: sections.length, strokes: strokes.length, clicks: clicks.length };
   return {
     marks,
-    header: header(manifest, sections.length, clicks.length > 0),
+    header: header(manifest, counts),
     sections,
     dir: manifest.dir,
-    intro: documentIntro(manifest, sections.length, clicks.length > 0),
+    intro: documentIntro(manifest, counts),
   };
 }
 
@@ -667,6 +768,8 @@ interface Placed {
 interface PlacedRun {
   text: string;
   parts: ScreenTextPart[];
+  /** A word was said in it (not only marks). */
+  said: boolean;
 }
 
 /** A piece of a run being built: words or whitespace, or a mark. */
@@ -689,6 +792,7 @@ function finishRun(pieces: ReadonlyArray<RunPiece>): PlacedRun {
   return {
     text: pieces.map((p) => p.text).join("").trim(),
     parts: parts.filter((p) => p.kind !== "text" || p.text),
+    said: pieces.some((p) => !p.part && !!p.text.trim()),
   };
 }
 
@@ -715,7 +819,7 @@ function placeRuns(body: string, annotation: ScreenAnnotation, opts: AnnotateOpt
     if (mark.closeText && mark.endMs !== undefined) {
       const end = boundary(mark.endMs);
       const close: ScreenTextPart = mark.part?.kind === "stroke"
-        ? { kind: "strokeEnd", n: mark.part.n, color: mark.part.color }
+        ? { kind: "strokeEnd", n: mark.part.n, color: mark.part.color, label: mark.part.label }
         : { kind: "text", text: mark.closeText };
       if (end > k) placed.push({ k: end, ms: mark.endMs, rank: 0, text: mark.closeText, part: close });
     }
@@ -763,8 +867,18 @@ function placeRuns(body: string, annotation: ScreenAnnotation, opts: AnnotateOpt
 }
 
 /**
+ * A section's heading and title as composed: with «ничего не сказано»
+ * when the take has words (`spoken`) but none fell in its run. With
+ * nothing said at all the stop's reason already says so: no flag.
+ */
+function composedHeads(section: ScreenSection, run: PlacedRun, spoken: boolean): { heading: string; title: string } {
+  const flag = spoken && !run.said ? ` · ${NOTHING_SAID}` : "";
+  return { heading: section.heading + flag, title: section.title + flag };
+}
+
+/**
  * The transcript of a screen take: the header, then one section per
- * screenshot — its heading, its strokes' frames, what was said up to it
+ * screenshot — its heading, its strokes' lines, what was said up to it
  * with the marks in place — then what was said after the last one, under
  * its own heading; blocks separated by a blank line. With no screenshot
  * the text with its marks follows the header as one block. `text` is the
@@ -782,7 +896,8 @@ export function annotateTranscript(
   const blocks: string[] = [annotation.header];
   if (!body) blocks.push(String(opts.silence || "").trim());
   annotation.sections.forEach((section, i) => {
-    blocks.push([section.heading, section.detail, runs[i].text].filter(Boolean).join("\n"));
+    const { heading } = composedHeads(section, runs[i], !!body);
+    blocks.push([heading, ...section.strokes, runs[i].text].filter(Boolean).join("\n"));
   });
   const after = runs[annotation.sections.length].text;
   if (after) blocks.push(annotation.sections.length ? `${AFTER_LAST_SHOT_HEADING}\n${after}` : after);
@@ -791,10 +906,12 @@ export function annotateTranscript(
 
 /** One screenshot's page of a screen take's document. */
 export interface ScreenDocumentPage {
-  /** "Скрин 7 · 01:04–02:47" */
+  /** "Скрин 7 · 01:04–02:47 · Safari — Alerts", with its flags. */
   title: string;
   /** Absolute path of its picture; "" when it was not saved. */
   image: string;
+  /** Its strokes' lines, as the digest writes them. */
+  strokes: string[];
   /** What was said up to it, since the previous one, marks in place. */
   text: ScreenTextPart[];
 }
@@ -803,8 +920,8 @@ export interface ScreenDocumentPage {
  * A screen take's result as pages — what the desktop shell lays out as a
  * PDF (desktop/screen-pdf.js validates it). The same sections and runs
  * `annotateTranscript` joins into the text digest, with the marks as
- * structured parts the PDF draws as themselves. What the picture already
- * shows — a stroke's frame and place — is left to the picture.
+ * structured parts the PDF draws as themselves, and the same stroke lines
+ * under each page's title.
  */
 export interface ScreenDocument {
   /** The take's folder: every picture is in it, and the PDF goes there. */
@@ -838,8 +955,9 @@ export function screenDocumentFromTranscript(
     dir: annotation.dir,
     intro,
     pages: annotation.sections.map((section, i) => ({
-      title: section.title,
+      title: composedHeads(section, runs[i], !!body).title,
       image: section.image,
+      strokes: [...section.strokes],
       text: runs[i].parts,
     })),
     after: runs[annotation.sections.length].parts,

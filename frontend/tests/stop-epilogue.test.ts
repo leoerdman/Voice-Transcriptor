@@ -419,7 +419,7 @@ describe("keepLiveTranscript — a take without a final transcript keeps its liv
     const kept = keepLiveTranscript("  ", marks, 10_000);
     expect(kept.text).toBe([
       marks.header,
-      "### Скрин 1 · 00:00–00:09 · shot-01.png\nШтрихи: 1 — 70–78% × 50–56%\n[✏️1 красный обвод, справа]",
+      "### Скрин 1 · 00:00–00:09 · shot-01.png\n1.1 — красная обводка, справа, 70–78% × 50–56%\n[✏️1.1 красная обводка]",
     ].join("\n\n"));
     expect(kept.note).toBe("The screen marks are kept as the transcript.");
   });
@@ -546,7 +546,7 @@ describe("a screen take with no speech keeps its header first", () => {
     expect(keptTranscriptText(kept, "[ Silence ]")).toBe([
       screen.header,
       "[ Silence ]",
-      "### Скрин 1 · 00:00–00:03 · shot-01.png\nШтрихи: 1 — 10–20% × 10–20%\n[✏️1 жёлтый обвод, вверху слева]",
+      "### Скрин 1 · 00:00–00:03 · shot-01.png\n1.1 — жёлтая обводка, вверху слева, 10–20% × 10–20%\n[✏️1.1 жёлтая обводка]",
     ].join("\n\n"));
   });
 });

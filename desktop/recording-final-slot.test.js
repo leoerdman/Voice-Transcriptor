@@ -46,7 +46,8 @@ const SCREEN_DOC = {
   pages: [{
     title: "Скрин 1 · 00:00–00:05",
     image: "/rec/take.screens/shot-01-preview.jpg",
-    text: [{ kind: "text", text: "раз " }, { kind: "stroke", n: 1, color: "#ffcc00" }, { kind: "text", text: " два" }],
+    strokes: ["1.1 — жёлтая рамка, вверху слева, 5–25% × 8–18%"],
+    text: [{ kind: "text", text: "раз " }, { kind: "stroke", n: 1, color: "#ffcc00", label: "1.1" }, { kind: "text", text: " два" }],
   }],
   after: [{ kind: "text", text: "три" }],
 };

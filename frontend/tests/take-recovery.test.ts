@@ -83,7 +83,7 @@ describe("recoveredTakeTranscript", () => {
     );
     // 5 s of 20 s → a quarter in; 15 s → three quarters in. Not all at the end.
     const out = recoveredTakeTranscript(spoken, screenTake.screens);
-    expect(out.indexOf("[✏️1 штрих")).toBeLessThan(out.indexOf("съехала"));
+    expect(out.indexOf("[✏️1.1 штрих")).toBeLessThan(out.indexOf("съехала"));
     // 8 words, the shot three quarters in: «здесь тоже» came after it.
     expect(out.indexOf("съехала")).toBeLessThan(out.indexOf("### После последнего скрина"));
     expect(out.indexOf("### После последнего скрина")).toBeLessThan(out.indexOf("здесь тоже"));
@@ -104,7 +104,7 @@ describe("planTakeRecovery — after a crash mid-take", () => {
     expect(w.name).toBe(screenTake.name);
     expect(w.archiveDir).toBe(screenTake.archiveDir);
     expect(w.transcriptText).toContain("кнопка");
-    expect(w.transcriptText).toContain("[✏️1 штрих, справа]");
+    expect(w.transcriptText).toContain("[✏️1.1 штрих]");
     expect(w.transcriptText).toContain("### Скрин 1 · 00:00–00:15 · shot-01.png");
     expect(w.transcriptText.match(/Диктовка с рисованием по экрану/g)).toHaveLength(1);
     expect(w.transcriptText.match(/^### Скрин /gm)).toHaveLength(1);
@@ -131,7 +131,7 @@ describe("planTakeRecovery — after a crash mid-take", () => {
     // The header, then the screenshot's section with its one mark.
     const text = plan.writes[0].transcriptText;
     expect(text.split("\n\n")).toHaveLength(2);
-    expect(text.split("\n\n")[1]).toBe("### Скрин 1 · 00:00–00:15 · shot-01.png\nШтрихи: 1 — центр 74%, 53%\n[✏️1 штрих, справа]");
+    expect(text.split("\n\n")[1]).toBe("### Скрин 1 · 00:00–00:15 · shot-01.png\n1.1 — штрих, справа, центр 74%, 53%\n[✏️1.1 штрих]");
     expect(plan.writes[0].title).toBe(screenTake.title);
     expect(plan.writes[0].sourceText).toBe(screenTake.sourceText);
   });
@@ -140,7 +140,7 @@ describe("planTakeRecovery — after a crash mid-take", () => {
     const plan = planTakeRecovery(null, [screenTake]);
     expect(plan.writes).toHaveLength(1);
     expect(plan.writes[0].fromDraft).toBe(false);
-    expect(plan.writes[0].transcriptText).toContain("папка: /rec/Screen Sessions/Recovered.screens");
+    expect(plan.writes[0].transcriptText).toContain("\nПапка: /rec/Screen Sessions/Recovered.screens\n");
     expect(plan.writes[0].provider).toBe("local");
     expect(plan.shown).toBe(plan.writes[0]);
   });
