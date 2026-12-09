@@ -3,6 +3,15 @@
 All notable changes to Transcriptor are documented here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.6.45] - 2026-12-10
+
+### Changed
+
+- **A screen take is pasted as text again by default.** The PDF stays an option in Settings; a PDF setting left on from 1.6.43–1.6.44 is switched back to text once.
+- **The text says more, and reads easier.** The header sums the take up (date, screenshots, strokes, clicks, apps). Each screenshot's heading names the app and window it was taken from. Every stroke has its own line — its ID (screenshot.number, e.g. 2.1), colour and shape, place and frame in percent, its close-up — and the marks in the speech carry the same ID. A screenshot with nothing drawn or nothing said is marked so.
+- **Numbers and lines read better on screenshots.** Bigger numbers (black digit, thin light-and-dark edge), a contrasting edge under every line so yellow and white show on light pages, and a dashed frame around pen strokes in the picture.
+- **The PDF shows the stroke lines with their frames**, the same as the text.
+
 ## [1.6.42] - 2026-11-24
 
 ### Changed

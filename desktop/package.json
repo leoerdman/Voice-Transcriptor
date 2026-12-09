@@ -1,6 +1,6 @@
 {
   "name": "transcriptor",
-  "version": "1.6.44",
+  "version": "1.6.45",
   "description": "Voice-to-text transcription with auto-paste",
   "author": "Leo Erdman",
   "license": "MIT",
