@@ -5,8 +5,8 @@ What these tests pin (backend/screen_sessions.py is the SSOT):
   * a staged session is MOVED beside its recording as ``<stem>.screens``
     and the paths in ``events.json`` follow it;
   * a recording's screenshot folder is kept or collected by the SAME rule
-    as its audio — one policy, one ranking, one exemption (newest five
-    for the Screen Sessions collection) — never by a second count;
+    as its audio — one policy, one ranking, one exemption (the collection's
+    count in AUDIO_RETENTION_POLICIES) — never by a second count;
   * deleting the archive deletes the screenshots with their recordings;
   * a staged session no save adopted ages out on the recovery schedule;
   * only names the desktop shell writes can be served.
@@ -359,21 +359,43 @@ class ArchiveIntegrationTests(unittest.TestCase):
         for p in (audio, screens):
             os.utime(p, (mtime, mtime))
 
+    def _keep_count(self) -> int:
+        """The collection's count, read from the SSOT — these tests pin the
+        mechanism, ``test_screen_sessions_keep_*`` in test_audio_retention
+        pins the number."""
+        return self.main.AUDIO_RETENTION_POLICIES[self.main.RECORDING_COLLECTION_SCREEN].max_items
+
+    def _takes(self, total: int) -> None:
+        for i in range(total):
+            self._recording(f"take-{i}", NOW - (total - i) * 60)
+
     def test_screenshots_follow_the_audio_rule_of_their_collection(self) -> None:
-        for i in range(7):
-            self._recording(f"take-{i}", NOW - (7 - i) * 60)
+        keep = self._keep_count()
+        total = keep + 2
+        self._takes(total)
         self.main._prune_recording_audio(self.screen_dir, now=NOW)
         kept_screens = sorted(p.name for p in self.screen_dir.glob("*.screens"))
         kept_audio = sorted(p.name for p in self.screen_dir.glob("*.wav"))
-        self.assertEqual(kept_screens, [f"take-{i}.screens" for i in range(2, 7)])
-        self.assertEqual(kept_audio, [f"take-{i}.wav" for i in range(2, 7)])
-        self.assertEqual(len(list(self.screen_dir.glob("*.txt"))), 7, "transcripts are never collected")
+        self.assertEqual(kept_screens, sorted(f"take-{i}.screens" for i in range(2, total)))
+        self.assertEqual(kept_audio, sorted(f"take-{i}.wav" for i in range(2, total)))
+        self.assertEqual(len(list(self.screen_dir.glob("*.txt"))), total, "transcripts are never collected")
+
+    def test_an_evening_of_training_takes_keeps_every_take_media(self) -> None:
+        # 2026-12-10: a training session dictated a dozen screen takes in
+        # under an hour, and the agent copying them into the training
+        # folder found the early takes' screenshots and audio already
+        # collected by the newest-five rule. Twelve takes in a row — the
+        # oldest of them included — must all keep their media.
+        self._takes(12)
+        self.main._prune_recording_audio(self.screen_dir, now=NOW)
+        self.assertEqual(len(list(self.screen_dir.glob("*.screens"))), 12)
+        self.assertEqual(len(list(self.screen_dir.glob("*.wav"))), 12)
+        self.assertTrue((self.screen_dir / "take-0.screens" / "shot-01.png").exists())
 
     def test_the_recording_just_saved_keeps_its_screenshots(self) -> None:
-        # take-0 is the oldest of seven but the one being saved: exempt,
-        # yet still ranked, so only take-1 falls past the newest five.
-        for i in range(7):
-            self._recording(f"take-{i}", NOW - (7 - i) * 60)
+        # take-0 is the oldest but the one being saved: exempt, yet still
+        # ranked, so only take-1 falls past the newest N.
+        self._takes(self._keep_count() + 2)
         self.main._prune_recording_audio(self.screen_dir, keep_stems=("take-0",), now=NOW)
         self.assertTrue((self.screen_dir / "take-0.screens").exists())
         self.assertFalse((self.screen_dir / "take-1.screens").exists())
@@ -412,15 +434,16 @@ class OneRecordingOneRuleTests(unittest.TestCase):
         # Finder writing .DS_Store into the OLDEST take's folder made it the
         # "newest" screens folder: its screenshots survived while a newer
         # take's were collected, and audio/screens of one recording split.
-        for i in range(6):
-            self._recording(f"take-{i}", NOW - (6 - i) * 60)
+        total = self.main.AUDIO_RETENTION_POLICIES[self.main.RECORDING_COLLECTION_SCREEN].max_items + 1
+        for i in range(total):
+            self._recording(f"take-{i}", NOW - (total - i) * 60)
         touched = self.screen_dir / "take-0.screens"
         os.utime(touched, (NOW, NOW))
         self.main._prune_recording_audio(self.screen_dir, now=NOW)
         kept_screens = sorted(p.name for p in self.screen_dir.glob("*.screens"))
         kept_audio = sorted(p.name for p in self.screen_dir.glob("*.wav"))
-        self.assertEqual(kept_audio, [f"take-{i}.wav" for i in range(1, 6)])
-        self.assertEqual(kept_screens, [f"take-{i}.screens" for i in range(1, 6)])
+        self.assertEqual(kept_audio, sorted(f"take-{i}.wav" for i in range(1, total)))
+        self.assertEqual(kept_screens, sorted(f"take-{i}.screens" for i in range(1, total)))
 
     def _app_screens_without_transcript(self, stem: str, mtime: float) -> Path:
         folder = self.screen_dir / f"{stem}.screens"

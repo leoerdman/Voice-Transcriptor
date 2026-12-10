@@ -3,6 +3,12 @@
 All notable changes to Transcriptor are documented here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Changed
+
+- **Screen takes keep their screenshots and audio four times longer: the newest 20 instead of 5.** Five were gone within the hour of a training session, before the early takes could be copied out. A take is about 5 MB, so twenty stay near 100 MB; `TRANSCRIPTOR_SCREEN_AUDIO_KEEP_COUNT` still overrides it. Nothing already on disk is removed by the change, and transcripts are still never deleted.
+
 ## [1.6.46] - 2026-12-10
 
 ### Changed

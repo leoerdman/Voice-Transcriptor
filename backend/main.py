@@ -3606,7 +3606,12 @@ AUDIO_RETENTION_POLICIES: dict[str, AudioRetentionPolicy] = {
         max_items=max(0, _env_int("TRANSCRIPTOR_UPLOAD_AUDIO_KEEP_COUNT", 20)),
     ),
     RECORDING_COLLECTION_SCREEN: AudioRetentionPolicy(
-        max_items=max(0, _env_int("TRANSCRIPTOR_SCREEN_AUDIO_KEEP_COUNT", 5)),
+        # 5 → 20 (owner, 2026-12-10). Five takes were gone within the
+        # hour of a training session: the agent copying each take's
+        # screenshots and audio into the training folder found the early
+        # ones already collected. A take is ~5 MB (screens + wav), so
+        # twenty stay near 100 MB. The env var below still overrides it.
+        max_items=max(0, _env_int("TRANSCRIPTOR_SCREEN_AUDIO_KEEP_COUNT", 20)),
     ),
 }
 # The archive ROOT predates the collection subfolders: everything saved

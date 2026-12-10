@@ -147,9 +147,9 @@ class PolicyTableTests(AudioRetentionTestBase):
         self.assertEqual(policy.max_items, 20)
         self.assertTrue(policy.enabled)
 
-    def test_screen_sessions_keep_the_newest_five_and_have_no_age_limit(self) -> None:
+    def test_screen_sessions_keep_the_newest_twenty_and_have_no_age_limit(self) -> None:
         policy = self.main.AUDIO_RETENTION_POLICIES[self.main.RECORDING_COLLECTION_SCREEN]
-        self.assertEqual(policy.max_items, 5)
+        self.assertEqual(policy.max_items, 20)
         self.assertEqual(policy.max_age_sec, 0)
         self.assertEqual(
             self.main._audio_retention_policy_for_dir(
