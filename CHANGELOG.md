@@ -3,7 +3,7 @@
 All notable changes to Transcriptor are documented here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [1.6.47] - 2026-12-10
 
 ### Changed
 
