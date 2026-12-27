@@ -14212,7 +14212,8 @@ async function stopLive(
         // An envelope with EMPTY text and no error is NOT missing: that
         // is the backend saying the recording holds no speech, and
         // re-decoding it would spend seconds to be told so again.
-        const failure = envelope?.error || getLiveStreamError(sessionUiToken) || "no final envelope";
+        const reportedFailure = envelope?.error || getLiveStreamError(sessionUiToken) || "";
+        const failure = reportedFailure || "no final envelope";
         console.log(`[trace stopLive] envelope missing waitMs=${envelopeWaitMs.toFixed(0)} reason="${failure}"`);
         patchCurrentRecordingSummary({
           title: provisionalTitle,
@@ -14223,7 +14224,9 @@ async function stopLive(
           `No final envelope (${failure}).`,
         );
         transcriptSource = transcriptRaw ? "ondisk-fallback" : "none";
-        if (!transcriptRaw) transcriptionFailure = explainNetworkError(failure, "Couldn't transcribe");
+        if (!transcriptRaw) transcriptionFailure = reportedFailure
+          ? explainNetworkError(reportedFailure, "Couldn't transcribe")
+          : "Couldn't transcribe: the connection to the transcription service dropped, and the saved audio couldn't be transcribed either. Check the internet connection (or try a VPN).";
         patchCurrentRecordingSummary({
           title: provisionalTitle,
           status: transcriptRaw
