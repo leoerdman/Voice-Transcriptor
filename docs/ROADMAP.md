@@ -5,6 +5,11 @@ holds only what has a date and a person to do it.
 
 ## Owner
 
+- **2027-01-13 — revisit macOS updates from GitHub Releases.**
+  Extend the existing release check with a verified download and a user-confirmed
+  Update & Restart flow. Check signing and notarization requirements, preserve
+  permissions and local data, defer while recording, and test rollback on a second Mac.
+
 - **2026-12-03 — live check of 1.6.29 (Bluetooth microphone waking).**
   After a pause of more than 5 minutes, dictate through the Bluetooth headset
   (Leo Liberty 5 BT) and confirm the first word is in the text.

@@ -3,6 +3,19 @@
 All notable changes to Transcriptor are documented here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.6.48] - 2026-12-30
+
+### Added
+
+- Start drawing during voice dictation with the screen shortcut. Either recording shortcut then stops the same take.
+- Settings shows five macOS permission checks below Shortcuts with links to System Settings.
+
+### Fixed
+
+- Drawing tools and strokes can appear in full-display shares while Transcriptor excludes its own controls from screenshots.
+- A single empty System Events response or a lost helper reply no longer invalidates a working Auto Paste permission.
+- Show a readable error when live transcription and decoding the saved audio both fail.
+
 ## [1.6.47] - 2026-12-10
 
 ### Changed
