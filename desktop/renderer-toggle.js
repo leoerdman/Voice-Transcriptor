@@ -65,17 +65,17 @@ function toggleDispatchScript({ allowStart, startDetail = { mode: "voice" }, not
         state.startBlocked = true;
         return state;
       }
-      // The detail is read only when this press STARTS a recording: it says
-      // which kind (voice or screen) and, for screen mode, the session id
-      // the renderer hands back to main when the take stops.
-      window.dispatchEvent(new CustomEvent('transcriptor-hotkey-toggle', { detail: ${JSON.stringify(startDetail)} }));
+      const event = new CustomEvent('transcriptor-hotkey-toggle', { cancelable: true, detail: ${JSON.stringify(startDetail)} });
+      window.dispatchEvent(event);
       state.dispatched = true;
-      state.recording = !isRec;
+      // Adding drawing tools cancels the stop, even below the discard floor.
+      state.recording = !isRec || event.defaultPrevented === true;
+      if (state.recording) state.discarded = false;
       // The take this press left starting, read after the (synchronous)
       // dispatch: this press's own, or one an earlier press already began
       // that this press joined. Main opens the screen session under ITS id,
       // with the take's "record clicks" setting.
-      if (!isRec) {
+      if (state.recording) {
         const take = typeof window.__transcriptorLiveTake === 'function' ? window.__transcriptorLiveTake() : null;
         state.take = take
           ? { mode: String(take.mode || ''), screenSessionId: String(take.screenSessionId || ''), screenClicks: take.screenClicks === true }

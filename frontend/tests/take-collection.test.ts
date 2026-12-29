@@ -12,6 +12,7 @@ import {
   recoveryPromoteBody,
   LIVE_TAKE_CONTROL_TYPE,
   liveTakeUpdateMessage,
+  shouldAddDrawing,
   stoppedTakeCollection,
 } from "../src/take-collection";
 
@@ -105,9 +106,15 @@ describe("liveTakeUpdateMessage — the live socket's take update (S-04)", () =>
     });
   });
 
-  it("names the collection of the take it describes", () => {
-    expect(liveTakeUpdateMessage({ mode: "screen", screenSessionId: "screen-20261120-100000-000" }).recording_collection)
-      .toBe("screen");
+  it("adds drawing once and lets either shortcut stop a screen take", () => {
+    const screen = liveTakeFromRequest({ mode: "screen", screenSessionId: SID });
+    expect(shouldAddDrawing("voice", screen)).toBe(true);
+    expect(shouldAddDrawing("voice", VOICE_TAKE)).toBe(false);
+    expect(shouldAddDrawing("screen", screen)).toBe(false);
+    expect(shouldAddDrawing("screen", VOICE_TAKE)).toBe(false);
+    expect(liveTakeUpdateMessage(screen)).toEqual({
+      type: "take", recording_collection: "screen", screen_session_id: SID,
+    });
   });
 });
 

@@ -21,12 +21,14 @@ function runInFakeRenderer(script, { now, recording = false, onToggle = () => {}
     __transcriptorStartBlocked: startBlocked === undefined ? undefined : () => startBlocked,
     __transcriptorLiveTake: take ? () => take() : undefined,
     __transcriptorLiveStatusSnapshot: () => ({ timerText: "00:01", autoSendEnter: false }),
+    __transcriptorRecordingTooShort: () => recording,
     __transcriptorIsRecording: recording,
     __transcriptorCurrentRecordingId: recording ? 3 : 0,
     dispatchEvent: (e) => { dispatched.push(e); onToggle(e); },
   };
   class CustomEvent {
-    constructor(type, init) { this.type = type; this.detail = init?.detail; }
+    constructor(type, init) { this.type = type; this.detail = init?.detail; this.cancelable = init?.cancelable; }
+    preventDefault() { this.defaultPrevented = this.cancelable; }
   }
   const context = {
     window,
@@ -124,4 +126,17 @@ test("a queued start only ever starts: it never stops a take it did not start", 
   const idle = runInFakeRenderer(script, { now: 9_000 });
   assert.equal(idle.result.dispatched, true);
   assert.equal(idle.result.recording, true);
+});
+
+test("adding drawing cancels even a short take's discard and keeps its recording id", () => {
+  const startDetail = { mode: "screen", screenSessionId: "screen-20261121-024206-102" };
+  const script = toggleDispatchScript({ allowStart: false, startDetail, notAfter: 10000 });
+  const { result } = runInFakeRenderer(script, {
+    now: 9000, recording: true, onToggle: e => e.preventDefault(), take: () => startDetail,
+  });
+  assert.equal(result.recordingId, 3);
+  assert.equal(result.wasRecording, true);
+  assert.equal(result.recording, true);
+  assert.equal(result.discarded, false);
+  assert.equal(result.take.screenSessionId, startDetail.screenSessionId);
 });

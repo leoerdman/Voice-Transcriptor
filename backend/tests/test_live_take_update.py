@@ -32,6 +32,17 @@ class FakeSocket:
 
 
 class TakeUpdateTests(unittest.TestCase):
+    def test_adding_drawing_attaches_the_session_to_existing_audio(self):
+        with tempfile.TemporaryDirectory() as d:
+            rec = _recovery(Path(d), "live", "")
+            sid = "screen-20261120-161137-697"
+            backend_main._apply_live_take_update(rec, {
+                "type": "take", "recording_collection": "screen", "screen_session_id": sid,
+            })
+            saved = json.loads(rec["meta_path"].read_text())
+            self.assertEqual(saved["recording_collection"], "screen")
+            self.assertEqual(saved["screen_session_id"], sid)
+
     def test_demotion_refiles_the_sidecar_as_live_and_drops_the_screen_session(self):
         with tempfile.TemporaryDirectory() as d:
             rec = _recovery(Path(d))

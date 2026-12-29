@@ -40,6 +40,10 @@ export function liveTakeFromRequest(request: { mode?: string; screenSessionId?: 
   return request.mode === "screen" && id ? { mode: "screen", screenSessionId: id } : VOICE_TAKE;
 }
 
+export function shouldAddDrawing(current: LiveRecordingMode, request: LiveTake): boolean {
+  return current === "voice" && request.mode === "screen" && !!request.screenSessionId;
+}
+
 export function liveRecordingCollection(mode: LiveRecordingMode): RecordingCollection {
   return mode === "screen" ? RECORDING_COLLECTIONS.screen : RECORDING_COLLECTIONS.live;
 }
@@ -73,8 +77,12 @@ export const LIVE_TAKE_CONTROL_TYPE = "take";
  * opened, so the backend re-files the take's recovery sidecar — a crash
  * after a screen take was demoted must recover it under Live.
  */
-export function liveTakeUpdateMessage(take: LiveTake): { type: typeof LIVE_TAKE_CONTROL_TYPE; recording_collection: RecordingCollection } {
-  return { type: LIVE_TAKE_CONTROL_TYPE, recording_collection: liveRecordingCollection(take.mode) };
+export function liveTakeUpdateMessage(take: LiveTake): { type: typeof LIVE_TAKE_CONTROL_TYPE; recording_collection: RecordingCollection; screen_session_id?: string } {
+  return {
+    type: LIVE_TAKE_CONTROL_TYPE,
+    recording_collection: liveRecordingCollection(take.mode),
+    ...(take.mode === "screen" ? { screen_session_id: take.screenSessionId } : {}),
+  };
 }
 
 /**

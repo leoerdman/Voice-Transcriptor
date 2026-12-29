@@ -220,6 +220,8 @@ import {
   liveTakeAfterVoiceTakeNotice,
   liveTakeFromRequest,
   liveTakeUpdateMessage,
+  shouldAddDrawing,
+  type LiveTake,
   stoppedTakeCollection,
   recordingCollectionFromDraft,
   recoveryPromoteBody,
@@ -10086,6 +10088,19 @@ window.__transcriptorLiveTake = () => ({
   screenClicks: liveScreenClicks,
 });
 
+function changeLiveTake(take: LiveTake): void {
+  liveRecordingMode = take.mode;
+  liveScreenSessionId = take.screenSessionId;
+  liveScreenClicks = take.mode === "screen" && readScreenClicksEnabled();
+  const socket = ws;
+  const message = JSON.stringify(liveTakeUpdateMessage(take));
+  if (socket?.readyState === WebSocket.OPEN) {
+    socket.send(message);
+  } else if (socket?.readyState === WebSocket.CONNECTING) {
+    socket.addEventListener("open", () => socket.send(message), { once: true });
+  }
+}
+
 // Holds the unsubscribe ``onScreenVoiceTake`` returns, so a second run of
 // the subscription (a Vite HMR re-run of top-level code) retires the first.
 let screenVoiceTakeUnsubscribe: (() => void) | null = null;
@@ -10106,20 +10121,7 @@ function subscribeToScreenVoiceTake(): void {
       );
       if (take.mode === liveRecordingMode) return;
       console.warn(`[trace screen] session ${screenSessionId} did not start; the take goes on as a voice take`);
-      liveRecordingMode = take.mode;
-      liveScreenSessionId = take.screenSessionId;
-      // The live socket was opened as a screen take, and its recovery
-      // sidecar says so: re-file it, or a crash from here on recovers
-      // the take into Screen Sessions with no screenshots. A socket still
-      // connecting gets it on open; one not yet created will be opened
-      // with the voice collection already.
-      const socket = ws;
-      const message = JSON.stringify(liveTakeUpdateMessage(take));
-      if (socket?.readyState === WebSocket.OPEN) {
-        socket.send(message);
-      } else if (socket?.readyState === WebSocket.CONNECTING) {
-        socket.addEventListener("open", () => socket.send(message), { once: true });
-      }
+      changeLiveTake(take);
     }) ?? null;
   } catch (e) {
     console.debug("screen mode: voice-take bridge unavailable", e);
@@ -14612,15 +14614,15 @@ document.getElementById("recordToggleBtn")?.addEventListener("click", () => {
 });
 
 window.addEventListener("transcriptor-hotkey-toggle", (ev) => {
-  if (isRecording) {
-    void stopLive(shouldAutoTranscribe(), { discard: recordingIsTooShortToKeep() });
+  const request = liveTakeFromRequest((ev as CustomEvent<Partial<LiveTake>>).detail || {});
+  if (!isRecording) {
+    void startLive(request);
+  } else if (shouldAddDrawing(liveRecordingMode, request)) {
+    // Cancel the default stop. Main reads the updated take synchronously.
+    ev.preventDefault();
+    changeLiveTake(request);
   } else {
-    // Main says which kind of take this press starts (voice or screen).
-    const detail = (ev as CustomEvent<{ mode?: string; screenSessionId?: string }>).detail || {};
-    void startLive({
-      mode: detail.mode === "screen" ? "screen" : "voice",
-      screenSessionId: String(detail.screenSessionId || ""),
-    });
+    void stopLive(shouldAutoTranscribe(), { discard: recordingIsTooShortToKeep() });
   }
 });
 

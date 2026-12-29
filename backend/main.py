@@ -5708,9 +5708,14 @@ def _apply_live_take_update(recovery: Optional[dict], payload: dict) -> None:
     if not collection:
         return
     meta = recovery["meta"]
+    sid = ""
+    if collection == RECORDING_COLLECTION_SCREEN:
+        sid = payload.get("screen_session_id")
+        if not isinstance(sid, str) or not screen_sessions.is_session_id(sid):
+            logger.warning("live take update ignored: invalid screen session")
+            return
     meta["recording_collection"] = collection
-    if collection != RECORDING_COLLECTION_SCREEN:
-        meta["screen_session_id"] = ""
+    meta["screen_session_id"] = sid
     try:
         atomic_write_json(recovery["meta_path"], dict(meta))
     except OSError as e:

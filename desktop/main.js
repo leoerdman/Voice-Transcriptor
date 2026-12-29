@@ -3376,7 +3376,30 @@ async function toggleRecordingFromShortcut(mode = "voice", { pressedAt: pressSta
       // renderer) owns it, and the take keeps what it was when it started.
       screenStart = startScreenTake(screenStartId, pressedAt, take.screenClicks === true);
     };
+    const settleScreenStart = async () => {
+      if (screenStart) {
+        // The controller never rejects a start and has already warned the
+        // user about a failed one; a take whose stop got there first was
+        // refused there, silently (D2 / D3).
+        const started = await screenStart;
+        traceStep(trace, "screen_mode_started", { outcome: started?.outcome || "", error: started?.error || "" });
+        const after = decideAfterScreenStart(started);
+        if (after !== AFTER_SCREEN_START.KEEP) {
+          retireScreenTake(screenStartId);
+          releaseCapsuleScreenHold();
+        }
+        if (after === AFTER_SCREEN_START.VOICE_TAKE) notifyRendererVoiceTake(screenStartId);
+        traceStep(trace, "screen_mode_after_start", { decision: after });
+      }
+    };
     beginScreenTake();
+    if (result.wasRecording && result.recording && result.dispatched) {
+      // Keep the original microphone, timer, clipboard and paste destination.
+      keepCapturedTarget = true;
+      await settleScreenStart();
+      traceEnd(trace, "drawing-requested", { recordingId: result.recordingId });
+      return;
+    }
 
     if (result.discarded) {
       // The renderer threw this recording away — it was shorter than the
@@ -3529,20 +3552,7 @@ async function toggleRecordingFromShortcut(mode = "voice", { pressedAt: pressSta
         recordingId: Number(confirmedStart.recordingId || 0),
       });
       await beginRecordingStatusSession();
-      if (screenStart) {
-        // The controller never rejects a start and has already warned the
-        // user about a failed one; a take whose stop got there first was
-        // refused there, silently (D2 / D3).
-        const started = await screenStart;
-        traceStep(trace, "screen_mode_started", { outcome: started?.outcome || "", error: started?.error || "" });
-        const after = decideAfterScreenStart(started);
-        if (after !== AFTER_SCREEN_START.KEEP) {
-          retireScreenTake(screenStartId);
-          releaseCapsuleScreenHold();
-        }
-        if (after === AFTER_SCREEN_START.VOICE_TAKE) notifyRendererVoiceTake(screenStartId);
-        traceStep(trace, "screen_mode_after_start", { decision: after });
-      }
+      await settleScreenStart();
       traceEnd(trace, "recording-started", { mode: startDetail.mode });
       return;
     }
