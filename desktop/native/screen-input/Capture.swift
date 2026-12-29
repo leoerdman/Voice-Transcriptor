@@ -12,11 +12,8 @@
 // origin of the main display, as everywhere in this protocol), cut to the
 // display that holds it, at that display's native pixel scale, without the
 // cursor, written as a PNG. Screen mode's own surfaces are never in it:
-// every one of them is content-protected (NSWindow.sharingType = .none,
-// which screencapture relied on), and the filter also leaves out every
-// window of the app that asked (`owner`) except its ordinary layer-0
-// windows — the overlays, palette and capsule sit above layer 0, so they
-// stay out even on a system that captured content-protected windows.
+// exclude the owner's elevated windows in our filter so other apps can
+// still share the drawing tools and strokes during a call.
 //
 // Any failure is answered, never hidden: the shell then falls back to
 // screencapture for that image. A display or app missing from the cached

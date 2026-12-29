@@ -82,7 +82,7 @@ const PASTE_PROBE_COMMAND = Object.freeze({
   cmd: "osascript",
   args: Object.freeze([
     "-e",
-    'tell application "System Events" to get name of first process whose frontmost is true',
+    'tell application "System Events" to count application processes',
   ]),
   timeoutMs: PASTE_PROBE_TIMEOUT_MS,
 });
@@ -208,6 +208,7 @@ function classifyPasteFailure(reason) {
     return "target";
   }
   if (
+    r.includes("probe-empty") ||
     r.includes("timed out") ||
     r.includes("timeout") ||
     r.includes("-1712") ||

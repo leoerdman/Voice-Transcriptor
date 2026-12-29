@@ -217,7 +217,7 @@ function createDictationHelper(deps) {
     /** The `ready` line's permission bits, refreshed by `permissions`. */
     permissions: () => (ready ? { accessibility: !!ready.accessibility, postEvents: !!ready.postEvents } : null),
     notePermissions(answer) {
-      if (ready && answer) {
+      if (ready && answer?.t === "permissions") {
         ready = { ...ready, accessibility: !!answer.accessibility, postEvents: !!answer.postEvents };
       }
     },

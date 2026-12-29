@@ -268,3 +268,14 @@ test("screen-mode:voice-take is sent by main and subscribed to by the renderer b
     "the bridge must hand back a way to unsubscribe",
   );
 });
+
+test("Settings lists exactly the privacy panes main allows the renderer to open", () => {
+  const html = fs.readFileSync(path.join(__dirname, "../frontend/index.html"), "utf8");
+  const keys = [...html.matchAll(/data-permission="(\w+)"/g)].map(m => m[1]);
+  assert.ok(html.indexOf('id="permissionsCard"') > html.indexOf('id="resetShortcutsBtn"'));
+  assert.deepEqual(keys.sort(), ["accessibility", "automation", "input", "microphone", "screen"]);
+  const map = mainSource.match(/const privacyPanes = new Map\(\[([\s\S]*?)\]\);/)[1];
+  assert.deepEqual([...map.matchAll(/\["(\w+)",/g)].map(m => m[1]).sort(), keys);
+  assert.match(preloadSource, /ipcRenderer\.invoke\("permissions:open", key\)/);
+  assert.match(mainSource, /mainWindowIpc\.handle\("permissions:open"/);
+});

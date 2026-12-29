@@ -2671,7 +2671,6 @@ function publishShortcutStatusToRenderer() {
 // kept out of the screenshots, exactly like the overlays themselves.
 function applyCapsuleScreenModeLayer(active) {
   if (!recordingStatusWindow || recordingStatusWindow.isDestroyed()) return;
-  try { recordingStatusWindow.setContentProtection(!!active); } catch { }
   try {
     if (active) recordingStatusWindow.setAlwaysOnTop(true, SCREEN_MODE_LAYERS.level, SCREEN_MODE_LAYERS.capsule);
     else recordingStatusWindow.setAlwaysOnTop(true, "floating");
@@ -4095,16 +4094,25 @@ function recordingStatusForAutoSendFailure(reason) {
   return "Send Failed";
 }
 
-function openPrivacyAccessibilitySettings() {
-  runCommand("open", ["x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"], {
-    timeoutMs: 5000
-  }).catch(() => { });
-}
+const privacyPanes = new Map([
+  ["microphone", "Microphone"], ["screen", "ScreenCapture"],
+  ["accessibility", "Accessibility"], ["automation", "Automation"],
+  ["input", "ListenEvent"],
+]);
 
-function openPrivacyAutomationSettings() {
-  runCommand("open", ["x-apple.systempreferences:com.apple.preference.security?Privacy_Automation"], {
-    timeoutMs: 5000
-  }).catch(() => { });
+let reviewPasteAccess = false;
+
+async function openPrivacySettings(key) {
+  const pane = privacyPanes.get(key);
+  if (process.platform !== "darwin" || !pane) return false;
+  try {
+    if (key === "accessibility" || key === "automation") reviewPasteAccess = true;
+    await shell.openExternal(`x-apple.systempreferences:com.apple.preference.security?Privacy_${pane}`);
+    return true;
+  } catch (error) {
+    appendMainLog(`[permissions] could not open ${pane}: ${error.message}`);
+    return false;
+  }
 }
 
 function isLinuxWaylandSession() {
@@ -4901,6 +4909,7 @@ function refreshMacAccessibilityTrustState({ prompt = false } = {}) {
 // ./paste-capability (pure, tested); the side effects live here.
 let pasteCapability = initialPasteCapability();
 let pasteCapabilityProbeInFlight = null;
+let systemEventsAccess = "unknown";
 
 /**
  * The user-facing half of the capability, as a status line: short enough
@@ -5033,6 +5042,7 @@ async function probePasteCapability(cause = "manual") {
     }
     const trusted = refreshMacAccessibilityTrustState() === true;
     if (!trusted) {
+      systemEventsAccess = "unknown";
       // No spawn: the verdict is already decided, and an Apple Event we
       // do not need is exactly the kind of thing that summons a TCC
       // prompt at startup. "Startup must not summon macOS permission
@@ -5055,13 +5065,15 @@ async function probePasteCapability(cause = "manual") {
       const res = await runCommand(PASTE_PROBE_COMMAND.cmd, PASTE_PROBE_COMMAND.args.slice(), {
         timeoutMs: PASTE_PROBE_COMMAND.timeoutMs,
       });
-      probeOk = !!res.ok && String(res.stdout || "").trim().length > 0;
+      probeOk = !!res.ok && Number(res.stdout) > 0;
       if (!probeOk) {
-        probeReason = compactLogText(String(res.stderr || res.stdout || "probe-empty").trim(), 160);
+        probeReason = compactLogText(String(res.stderr || "").trim() || "probe-empty", 160);
       }
     } catch (e) {
       probeReason = compactLogText(String(e?.message || e), 160);
     }
+    systemEventsAccess = probeOk ? "granted"
+      : classifyPastePermissionFailure(probeReason) === PASTE_PERMISSION_ROUTE.AUTOMATION ? "denied" : "unknown";
     pasteCapability = applyProbeResult(pasteCapability, {
       platform: "darwin",
       trusted,
@@ -5170,10 +5182,10 @@ function reportPastePermissionFailure(plan, reason = "") {
         return;
       }
       if (plan.service === TCC_SERVICE.AUTOMATION) {
-        openPrivacyAutomationSettings();
+        void openPrivacySettings("automation");
         return;
       }
-      openPrivacyAccessibilitySettings();
+      void openPrivacySettings("accessibility");
     })
     .catch((e) => {
       appendMainLog(`[paste-capability] self-heal report failed: ${compactLogText(String(e?.message || e), 120)}`);
@@ -5394,9 +5406,9 @@ async function promptMacPastePermissions(reason = "") {
   });
   if (res.response === 0) {
     if (route === PASTE_PERMISSION_ROUTE.AUTOMATION) {
-      openPrivacyAutomationSettings();
+      void openPrivacySettings("automation");
     } else {
-      openPrivacyAccessibilitySettings();
+      void openPrivacySettings("accessibility");
     }
   }
 }
@@ -5472,9 +5484,7 @@ async function requestMacMicrophonePermissionOnce() {
     detail: "Enable Transcriptor in System Settings -> Privacy & Security -> Microphone.",
   });
   if (res.response === 0) {
-    runCommand("open", ["x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"], {
-      timeoutMs: 5000
-    }).catch(() => { });
+    void openPrivacySettings("microphone");
   }
   return false;
 }
@@ -9825,11 +9835,29 @@ app.whenReady().then(async () => {
     return { devices };
   });
 
+  mainWindowIpc.handle("permissions:open", (_event, key) => openPrivacySettings(key));
+
   mainWindowIpc.handle("paste-capability:get-status", async () => {
-    const cap = await ensurePasteCapabilityFresh("renderer-query");
+    const mac = process.platform === "darwin";
+    const recheck = reviewPasteAccess;
+    reviewPasteAccess = false;
+    const cap = recheck ? await probePasteCapability("settings-return") : await ensurePasteCapabilityFresh("renderer-query");
+    const helper = mac ? await dictationHelper.request("permissions", {}, { timeoutMs: 800 }) : null;
+    if (helper?.t === "permissions") dictationHelper.notePermissions(helper);
+    const media = (kind) => {
+      try { return systemPreferences.getMediaAccessStatus(kind); } catch { return "unknown"; }
+    };
+    const access = (value) => typeof value === "boolean" ? (value ? "granted" : "denied") : "unknown";
     const context = pasteCapabilityMessageContext();
     return {
       state: cap.state,
+      permissions: mac ? {
+        microphone: media("microphone"),
+        screen: media("screen"),
+        accessibility: access(refreshMacAccessibilityTrustState() && helper?.accessibility !== false && helper?.postEvents !== false),
+        input: access(helper?.listenEvents),
+        automation: systemEventsAccess,
+      } : null,
       // The renderer's "Repair permissions" button is offered only where
       // there is a TCC row to repair. A bundle replaced under the running
       // process is not one: the fix is the relaunch the note names.

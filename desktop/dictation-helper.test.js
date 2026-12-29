@@ -353,3 +353,14 @@ test("PasteboardIO: a clipboard round trip on a private pasteboard gives back ev
     "an empty clipboard comes back empty",
   ]);
 });
+
+test("a lost permissions reply preserves the last native paste grant", () => {
+  const w = world();
+  w.helper.start();
+  w.children[0].say({ t: "ready", accessibility: true, postEvents: true });
+  w.helper.notePermissions({ t: LOST, reason: "timeout" });
+  assert.deepEqual(w.helper.permissions(), { accessibility: true, postEvents: true });
+  w.helper.notePermissions({ t: "permissions", accessibility: false, postEvents: false });
+  assert.deepEqual(w.helper.permissions(), { accessibility: false, postEvents: false });
+  w.helper.stop();
+});

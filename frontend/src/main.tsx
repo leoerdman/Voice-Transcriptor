@@ -888,7 +888,8 @@ declare global {
      * grant was invisible until a dictation silently went nowhere.
      */
     __transcriptorPasteCapability?: {
-      getStatus: () => Promise<{ state: string; title: string; fix: string; repairable?: boolean }>;
+      getStatus: () => Promise<{ state: string; title: string; fix: string; repairable?: boolean; permissions?: Record<string, string> | null }>;
+      open: (key: string) => Promise<boolean>;
       /**
        * Drop the stale TCC row and re-probe (main runs `tccutil reset`
        * for both services and answers with the new state). Offered only
@@ -3878,6 +3879,16 @@ function setSettingsArchiveStatus(message: string, tone: UiTone = "neutral"): vo
   el.className = `settings-save-status settings-save-status-${tone}`;
 }
 
+let permissionQuery = 0;
+
+document.getElementById("permissionsCard")?.addEventListener("click", async (event) => {
+  const key = (event.target as Element).closest<HTMLElement>("[data-permission]")?.dataset.permission;
+  if (!key) return;
+  const opened = await window.__transcriptorPasteCapability?.open(key).catch(() => false);
+  const error = document.getElementById("permissionOpenError");
+  if (error) error.hidden = !!opened;
+});
+
 /**
  * D-009: pull the Accessibility/paste-capability verdict and show it, or
  * hide the note when there is nothing to act on.
@@ -3893,7 +3904,23 @@ async function refreshPasteCapabilityNote(): Promise<void> {
   const button = document.getElementById("pasteCapabilityRepair") as HTMLButtonElement | null;
   if (!el) return;
   try {
+    const query = ++permissionQuery;
     const status = await window.__transcriptorPasteCapability?.getStatus();
+    if (query !== permissionQuery) return;
+    const card = document.getElementById("permissionsCard");
+    if (card && status?.permissions) {
+      const labels: Record<string, string> = {
+        granted: "Allowed", denied: "Denied", restricted: "Restricted", "not-determined": "Not requested",
+      };
+      for (const row of card.querySelectorAll<HTMLElement>("[data-permission]")) {
+        const badge = row.querySelector<HTMLElement>(".permission-status");
+        if (!badge) continue;
+        const state = status.permissions[row.dataset.permission || ""] || "unknown";
+        badge.dataset.state = state;
+        badge.textContent = labels[state] || "Not verified";
+      }
+      card.hidden = false;
+    }
     const fix = String(status?.fix || "").trim();
     const title = String(status?.title || "").trim();
     el.textContent = fix ? `${title} ${fix}` : "";
@@ -5636,6 +5663,7 @@ function parseViewName(value: string): ViewName {
 
 function switchView(view: ViewName): void {
   if (view === "settings") {
+    void refreshPasteCapabilityNote();
     void refreshLocalModels();
     // The shortcut badges and screen-mode rows need no refresh here:
     // main pushes the status on change and on load (onShortcutStatus).

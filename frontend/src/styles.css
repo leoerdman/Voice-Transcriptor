@@ -2245,6 +2245,35 @@ textarea:focus-visible,
   gap: 12px;
 }
 
+.permission-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 10px 8px;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  background: transparent;
+  border: 0;
+  border-radius: var(--control-radius);
+  cursor: pointer;
+}
+
+.permission-row:hover { background: var(--glass-control-bg); }
+.permission-row .hint { display: block; margin-top: 3px; }
+.permission-status {
+  padding: 4px 8px;
+  border-radius: 12px;
+  font-size: 12px;
+  background: var(--glass-control-bg);
+}
+.permission-status[data-state="granted"] { background: var(--success-soft-bg); }
+.permission-status:is([data-state="denied"], [data-state="restricted"]) {
+  background: rgba(220, 135, 45, 0.18);
+}
+
 .card-shortcuts .field-stack {
   display: grid;
   grid-template-columns: 1fr;

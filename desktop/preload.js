@@ -52,6 +52,7 @@ contextBridge.exposeInMainWorld("__transcriptorEngine", {
 // told what the state became.
 contextBridge.exposeInMainWorld("__transcriptorPasteCapability", {
   getStatus: () => ipcRenderer.invoke("paste-capability:get-status"),
+  open: (key) => ipcRenderer.invoke("permissions:open", key),
   repair: () => ipcRenderer.invoke("permissions:repair"),
 });
 

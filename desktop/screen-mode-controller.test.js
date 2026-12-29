@@ -147,7 +147,7 @@ function createWorld({ displays, helperReady = true, failLoad = () => false, hit
     }
 
     setIgnoreMouseEvents() { if (world.throwOn === "setIgnoreMouseEvents") throw new Error("refused"); }
-    setContentProtection() { if (world.throwOn === "setContentProtection") throw new Error("refused"); }
+    setContentProtection(value) { this.protected = value; if (world.throwOn === "setContentProtection") throw new Error("refused"); }
     setAlwaysOnTop() { }
     setVisibleOnAllWorkspaces() { }
     setOpacity(o) { this.opacity = o; }
@@ -178,7 +178,7 @@ function createWorld({ displays, helperReady = true, failLoad = () => false, hit
   const childProcess = {
     execFile(file, args, opts, done) {
       const outFile = args[args.length - 1];
-      world.screencaptures.push({ file, args });
+      world.screencaptures.push({ file, args, protected: world.windows.filter(w => !w.destroyed).every(w => w.protected) });
       const [width, height] = args[args.indexOf("-R") + 1].split(",").slice(2).map(Number);
       fs.writeFileSync(outFile, JSON.stringify({ w: width * 2, h: height * 2, raw: true }));
       setImmediate(() => done(null));
@@ -445,11 +445,14 @@ test("a capture the helper cannot take falls back to screencapture", async () =>
   world.helperCapture = "fail";
   try {
     await world.controller.start(ID);
+    assert.ok(world.windows.every(w => !w.protected), "drawing is visible in screen shares");
     drawStroke(world, [[100, 100], [200, 100]]);
     await tick(30);
     const result = await world.controller.takeShot("hotkey");
     assert.equal(result.index, 1);
     assert.equal(world.screencaptures.length, 1);
+    assert.ok(world.screencaptures[0].protected);
+    assert.ok(world.windows.every(w => !w.protected), "screen sharing resumes after capture");
     assert.deepEqual(world.screencaptures[0].args, ["-x", "-t", "png", "-R", "0,0,1000,800", result.files[0]]);
     assert.equal(paintedMoveTos(result.files[0]).length, 1);
     assert.ok(world.logs.some((l) => l.includes("native capture failed (capture-failed:SCStreamErrorDomain#-3801); screencapture takes the image")));

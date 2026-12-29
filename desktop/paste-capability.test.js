@@ -77,7 +77,7 @@ test("trusted + failing probe = broken — the stale post-update grant", () => {
   // The whole reason this module exists: AXIsProcessTrusted() says yes,
   // the real action says no. Reporting "pasted" here is the lie.
   const cap = applyProbeResult(initialPasteCapability(0), {
-    platform: "darwin", trusted: true, probeOk: false, probeReason: "probe-empty", now: 10,
+    platform: "darwin", trusted: true, probeOk: false, probeReason: "not authorized (-1743)", now: 10,
   });
   assert.equal(cap.state, PASTE_CAPABILITY.BROKEN);
   assert.match(cap.reason, /stale-grant/);
@@ -833,4 +833,11 @@ test("the activation settles live in PASTE_BUDGET and are counted in the worst c
     );
     assert.ok(cap.pasteBudgetWorstCaseMs(platform) <= cap.PASTE_POST_STOP_DEADLINE_MS, `${platform} fits the deadline`);
   }
+});
+
+test("an empty System Events reply cannot revoke a working paste grant", () => {
+  const active = applyProbeResult(initialPasteCapability(), { trusted: true, probeOk: true });
+  const next = applyProbeResult(active, { trusted: true, probeOk: false, probeReason: "probe-empty" });
+  assert.equal(next.state, PASTE_CAPABILITY.ACTIVE);
+  assert.equal(next.silentFailures, 1);
 });

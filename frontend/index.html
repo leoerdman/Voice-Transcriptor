@@ -904,17 +904,42 @@
               <div class="btn-row">
                 <button class="btn btn-ghost" id="resetShortcutsBtn" type="button">Reset to Default</button>
               </div>
-              <!--
-                D-009: whether macOS Accessibility actually lets this app
-                paste — not merely whether it is granted on paper. Hidden
-                unless the desktop bridge reports something the user can
-                act on (state "untrusted" or "broken"); populated by
-                refreshPasteCapabilityNote in main.tsx, which is the only
-                writer. Absent on non-macOS shells and in the browser
-                (no window.__transcriptorPasteCapability there), and
-                stays hidden until the first status arrives so it never
-                flashes a stale claim.
-              -->
+            </div>
+          </div>
+          <div class="card" id="permissionsCard" hidden>
+            <div class="card-header">
+              <h2>Permissions</h2>
+            </div>
+            <div class="field-stack">
+              <div class="hint">Select a permission to open macOS Privacy &amp; Security. If macOS asks, quit and reopen Transcriptor after making changes.</div>
+              <div class="permission-list">
+                <button class="permission-row" type="button" data-permission="microphone">
+                  <span><strong>Microphone</strong><span class="hint">Voice recording</span></span>
+                  <span class="permission-status">Checking…</span>
+                  <span aria-hidden="true">↗</span>
+                </button>
+                <button class="permission-row" type="button" data-permission="accessibility">
+                  <span><strong>Accessibility</strong><span class="hint">Drawing and automatic paste</span></span>
+                  <span class="permission-status">Checking…</span>
+                  <span aria-hidden="true">↗</span>
+                </button>
+                <button class="permission-row" type="button" data-permission="input">
+                  <span><strong>Input Monitoring</strong><span class="hint">Global shortcuts and mouse input</span></span>
+                  <span class="permission-status">Checking…</span>
+                  <span aria-hidden="true">↗</span>
+                </button>
+                <button class="permission-row" type="button" data-permission="screen">
+                  <span><strong>Screen Recording</strong><span class="hint">Screenshots in drawing mode</span></span>
+                  <span class="permission-status">Checking…</span>
+                  <span aria-hidden="true">↗</span>
+                </button>
+                <button class="permission-row" type="button" data-permission="automation">
+                  <span><strong>Automation</strong><span class="hint">System Events for fallback paste</span></span>
+                  <span class="permission-status">Checking…</span>
+                  <span aria-hidden="true">↗</span>
+                </button>
+              </div>
+              <div class="hint" id="permissionOpenError" role="status" hidden>Open System Settings → Privacy &amp; Security to review this permission.</div>
               <div class="settings-save-status settings-save-status-warning" id="pasteCapabilityNote" hidden></div>
               <!--
                 The one action behind that note. macOS keys a permission

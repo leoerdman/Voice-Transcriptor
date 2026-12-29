@@ -43,7 +43,7 @@
  * it — no menu bar, no Dock — or else of each display that has strokes
  * (or the display under the cursor when none does); ./screen-mode.js
  * (planShot) decides which. The overlays, the palette and the capsule are
- * content-protected while screen mode runs, so the capture is the screen
+ * excluded from our own captures, so the capture is the screen
  * itself; the strokes and their numbers are then painted onto it at the
  * image's own pixel scale by the overlay that drew them, and the agent's
  * cheap copies (a downscaled preview, a close-up per stroke) are cut from
@@ -597,6 +597,7 @@ function createScreenModeController(deps) {
   let session = null;
   let lastManifest = null;
   let overlays = new Map(); // displayId -> { win, bounds, ready, ops: [] }
+  const captureHolds = new WeakMap();
   let palette = null;
   let helper = null;
   let helperBuffer = "";
@@ -692,11 +693,8 @@ function createScreenModeController(deps) {
       recreate: () => replaceOverlay(display.id, w),
     });
     try {
-      // An overlay that took the mouse would block the whole display; one
-      // that is not content-protected would be in every screenshot. Either
-      // failure means this overlay must not be shown.
+      // An overlay that took the mouse would block the whole display.
       required("setIgnoreMouseEvents", () => w.setIgnoreMouseEvents(true));
-      required("setContentProtection", () => w.setContentProtection(true));
       optional("overlay setAlwaysOnTop", () => w.setAlwaysOnTop(true, SCREEN_MODE_LAYERS.level, SCREEN_MODE_LAYERS.overlay));
       optional("overlay spanAllWorkspaces", () => spanAllWorkspaces(w));
       await w.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(overlayHtml())}`);
@@ -894,8 +892,6 @@ function createScreenModeController(deps) {
       },
     });
     try {
-      // A palette that is not content-protected would be in every shot.
-      required("palette setContentProtection", () => w.setContentProtection(true));
     } catch (e) {
       w.destroy();
       throw e;
@@ -1383,8 +1379,29 @@ function createScreenModeController(deps) {
     const native = await captureWithHelper(bounds, outFile, displayId);
     if (native.ok) return { via: "helper", ms: native.ms };
     log(`[screen-mode] native capture failed (${native.reason}); screencapture takes the image`);
-    await captureWithScreencapture(bounds, outFile);
-    return { via: "screencapture" };
+    // Capture.swift filters our own windows. Only the command-line fallback
+    // needs window protection. Concurrent displays share the controls.
+    const held = [];
+    try {
+      for (const w of [overlays.get(displayId)?.win, palette, deps.capsuleWindow()]) {
+        if (!w || w.isDestroyed()) continue;
+        const count = captureHolds.get(w) || 0;
+        if (!count) w.setContentProtection(true);
+        captureHolds.set(w, count + 1);
+        held.push(w);
+      }
+      await captureWithScreencapture(bounds, outFile);
+      return { via: "screencapture" };
+    } finally {
+      for (const w of held) {
+        const count = captureHolds.get(w) - 1;
+        if (count) captureHolds.set(w, count);
+        else {
+          captureHolds.delete(w);
+          if (!w.isDestroyed()) optional("restore screen sharing", () => w.setContentProtection(false));
+        }
+      }
+    }
   }
 
   async function captureWithHelper(bounds, outFile, displayId) {
@@ -1481,8 +1498,8 @@ function createScreenModeController(deps) {
     // moment the capture is done they vanish with the flash. Taking them
     // off before the capture left the screen empty for the ~0.7 s the
     // shot took — "it cleared, then nothing, then it saved". The capture
-    // never shows the strokes either way (the overlays are
-    // content-protected); they are painted into the image from their
+    // never shows the strokes either way (our capture
+    // excludes the overlays); they are painted into the image from their
     // data, which the overlay keeps aside after `__detach`.
     //
     // 1. capture every area at once;
