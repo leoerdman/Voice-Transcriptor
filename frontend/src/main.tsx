@@ -75,6 +75,7 @@ import {
   chooseCaptureDevice,
   builtInMicBarelyHeard,
   decidePreRoll,
+  preRollSampleCount,
   decideWarmHold,
   decideWarmReuse,
   freezeCaptureForStop,
@@ -1308,11 +1309,13 @@ const UI_TOKENS = {
      * has no past to offer.
      */
     preRollMs: 500,
+    // Additional headroom for delivery of the physical key event.
+    preRollRingMs: 1500,
     /**
      * Oldest pre-roll sample that may still be prepended to a recording.
      *
      * While the context is rendering, the ring is rewritten every 2.7 ms
-     * and its oldest sample is exactly `preRollMs` old. A ring that
+     * and its oldest sample is at most `preRollRingMs` old. A ring that
      * stopped being written — suspended context, a machine that slept
      * between two presses — holds audio from some earlier minute, and
      * prepending that would put words the user did not just say at the
@@ -10623,6 +10626,7 @@ let sessionMicChoiceReason = "";
 /** The "built-in mic barely hears you" warning is shown once per launch. */
 let builtInMicWarningShown = false;
 let sessionPreRollMs = 0;
+let capturePressAt = 0;
 
 /**
  * The audio tracks of a stream, as ./capture-warm reads them.
@@ -10814,7 +10818,7 @@ function planWarmCaptureHold(): WarmHoldPlan {
     return refusedWarmHold("incomplete-graph", deviceLabel);
   }
   try {
-    heldNode.port.postMessage({ type: "arm", preRollMs: UI_TOKENS.capture.preRollMs });
+    heldNode.port.postMessage({ type: "arm", preRollMs: UI_TOKENS.capture.preRollRingMs });
   } catch (e) {
     // The port is gone, so the ring can never be filled and the hold
     // would buy nothing but a lit microphone indicator.
@@ -11188,8 +11192,10 @@ function acceptPreRoll(samples: unknown, lastWriteTime: number): void {
   const staleMs = Number.isFinite(lastWriteTime)
     ? (ac.currentTime - lastWriteTime) * 1000
     : Number.POSITIVE_INFINITY;
+  const count = preRollSampleCount(ac.sampleRate, UI_TOKENS.capture.preRollMs, Date.now() - capturePressAt, staleMs);
+  const audio = samples.subarray(Math.max(0, samples.length - count));
   const verdict = decidePreRoll({
-    sampleCount: samples.length,
+    sampleCount: audio.length,
     sampleRate: ac.sampleRate,
     staleMs,
     maxAgeMs: UI_TOKENS.capture.preRollMaxAgeMs,
@@ -11203,7 +11209,7 @@ function acceptPreRoll(samples: unknown, lastWriteTime: number): void {
   }
   sessionPreRollMs = verdict.durationMs;
   disarmStandbyFallback();
-  pushCapturedFrame(samples, verdict.durationMs);
+  pushCapturedFrame(audio, verdict.durationMs);
 }
 
 async function cleanupCancelledStartCaptureResources(): Promise<void> {
@@ -11793,7 +11799,7 @@ function pushCapturedFrame(input: Float32Array, preRollMs = 0): void {
     const summary = summarizeStartTrace(startMarks, totalMs);
     console.log(
       `[trace startLive] total=${totalMs.toFixed(0)}ms to first audio frame ` +
-      `warm=${sessionStartedWarm ? 1 : 0} preRollMs=${sessionPreRollMs.toFixed(0)} | ${summary.detail}`,
+      `warm=${sessionStartedWarm ? 1 : 0} preRollMs=${sessionPreRollMs.toFixed(0)} | ${summary.detail} pressToFrameMs=${Math.round(workletLastFrameAt - capturePressAt)}`,
     );
     (window as unknown as { __transcriptorStartTimings?: unknown }).__transcriptorStartTimings = {
       totalMs,
@@ -11826,15 +11832,14 @@ function pushCapturedFrame(input: Float32Array, preRollMs = 0): void {
   // A frame of exact zeros is a microphone that is not up yet, not a quiet
   // room (./mic-wake). The capsule and the "ready" tone follow it.
   const wake = micWake.observe(peak, frameMs);
+  window.__transcriptorMicWaking = wake.waking;
   if (wake.beganDead) {
-    window.__transcriptorMicWaking = true;
     console.log(
       `[trace startLive] first frame is digital silence — the microphone is still waking ` +
       `warm=${sessionStartedWarm ? 1 : 0} sinceStartMs=${(performance.now() - startT0).toFixed(0)}`,
     );
   }
   if (wake.justWoke) {
-    window.__transcriptorMicWaking = false;
     console.log(
       `[trace startLive] microphone woke: ${wake.silentMs.toFixed(0)}ms of digital silence before the first sound, ` +
       `sinceStartMs=${(performance.now() - startT0).toFixed(0)}`,
@@ -11974,7 +11979,7 @@ function micErrorTag(e: unknown): string {
 }
 
 async function startLive(
-  request: { mode?: LiveRecordingMode; screenSessionId?: string } = {},
+  request: { mode?: LiveRecordingMode; screenSessionId?: string; pressedAt?: number } = {},
 ): Promise<void> {
   // Single-flight guard. isBusy is only set AFTER the first await below
   // (ensureRecordingsArchiveReady), which means two concurrent startLive
@@ -11994,11 +11999,12 @@ async function startLive(
   // the moment the renderer received the toggle, not the moment the
   // microphone answered.
   startRequestedAt = Date.now();
+  capturePressAt = request.pressedAt && Number.isFinite(request.pressedAt) ? request.pressedAt : startRequestedAt;
   startT0 = performance.now();
   startMarks = [];
   startFirstFrameSeen = false;
   micWake = createMicWakeTracker();
-  window.__transcriptorMicWaking = false;
+  window.__transcriptorMicWaking = true;
   // The start tone at the press, warm or cold (recording-cues.ts says why
   // not at the first frame).
   console.log(`[cue] start ${playRecordingCue("start")}`);
@@ -12014,6 +12020,7 @@ async function startLive(
       abandonCapture: abandonLiveCapture,
     });
   } finally {
+    if (!isRecording) window.__transcriptorMicWaking = false;
     startLiveInFlight = false;
   }
 }
@@ -14642,9 +14649,10 @@ document.getElementById("recordToggleBtn")?.addEventListener("click", () => {
 });
 
 window.addEventListener("transcriptor-hotkey-toggle", (ev) => {
-  const request = liveTakeFromRequest((ev as CustomEvent<Partial<LiveTake>>).detail || {});
+  const detail = (ev as CustomEvent<Partial<LiveTake> & { pressedAt?: number }>).detail || {};
+  const request = liveTakeFromRequest(detail);
   if (!isRecording) {
-    void startLive(request);
+    void startLive({ ...request, pressedAt: detail.pressedAt });
   } else if (shouldAddDrawing(liveRecordingMode, request)) {
     // Cancel the default stop. Main reads the updated take synchronously.
     ev.preventDefault();

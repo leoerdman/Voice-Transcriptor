@@ -733,6 +733,13 @@ export function decidePreRoll(input: PreRollInput): PreRollDecision {
   return { accept: true, durationMs, ageMs, reason: "accepted" };
 }
 
+/** Keep the lead-in relative to the physical key press even if the
+ * renderer received it late. The last ring sample precedes delivery. */
+export function preRollSampleCount(rate: number, leadMs: number, pressAgeMs: number, staleMs: number): number {
+  const elapsed = Math.max(0, pressAgeMs - Math.max(0, staleMs));
+  return Math.round(rate * (leadMs + elapsed) / 1000);
+}
+
 export interface CaptureElapsedInput {
   now: number;
   /** When the renderer was ASKED to record (the hotkey press). */

@@ -355,6 +355,8 @@ test("PasteboardIO: a clipboard round trip on a private pasteboard gives back ev
     "an empty clipboard comes back empty",
     "only the current write can be pasted, even if another copy looks identical",
     "verify the inserted words and selection, including UTF-16 offsets",
+    "a transiently missing accessibility field is not a confirmed focus change",
+    "only a subsequent clipboard write waits for the remainder of the chord",
   ]);
 });
 

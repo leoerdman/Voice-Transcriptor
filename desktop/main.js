@@ -3266,8 +3266,8 @@ async function toggleRecordingFromShortcut(mode = "voice", { pressedAt: pressSta
   const pressedAt = pressStamp > 0 ? pressStamp : Date.now();
   const trace = createTrace("toggle_hotkey", { mode, pressAgeMs: Date.now() - pressedAt }, { startedAt: pressedAt });
   const startDetail = mode === "screen" && screenMode.isSupported()
-    ? { mode: "screen", screenSessionId: screenSessionId() }
-    : { mode: "voice" };
+    ? { mode: "screen", screenSessionId: screenSessionId(), pressedAt }
+    : { mode: "voice", pressedAt };
   shortcutToggleInFlight = true;
   let keepCapturedTarget = false;
   const frontAtHotkeyPromise = getFrontmostAppInfoWithTimeout(1200);
@@ -4581,7 +4581,7 @@ async function getFrontmostAppInfoWithTimeout(timeoutMs = 1200) {
   const fallback = { name: "", pid: 0, windowTitle: "", timedOut: true };
   try {
     return await Promise.race([
-      getFrontmostAppInfo(),
+      getFrontmostAppIdentityFast().then((front) => front || getFrontmostAppInfo()),
       new Promise((resolve) => {
         timer = setTimeout(() => resolve(fallback), Math.max(100, Number(timeoutMs) || 1200));
       }),
@@ -5788,6 +5788,7 @@ async function tryNativePaste(text, target, options, trace) {
     reverted: !!answer?.reverted,
     helperMs: answer?.ms || null,
     modifiers: answer?.modifiers || null,
+    focus: answer?.focus || "",
     frontPid: Number(answer?.front?.pid) || 0,
     frontBundleId: String(answer?.front?.bundleId || ""),
   };
@@ -8097,6 +8098,7 @@ function sweepEngineSiteLeftoversAtBoot() {
 }
 
 async function ensureBackendRuntime(python, repoRoot) {
+  const started = Date.now();
   const importCheck = await runCommand(
     python,
     ["-c", BACKEND_RUNTIME_IMPORT_CHECK],
@@ -8108,7 +8110,9 @@ async function ensureBackendRuntime(python, repoRoot) {
     // boot-initiated: a boot-time pip run wedged first-use for minutes and
     // could not be declined. Boot only reconciles an existing engine-site
     // against the pinned bundle (BUG-46 heal, log-only).
+    const importsDone = Date.now();
     await reconcileEngineSiteAtBoot(python, repoRoot);
+    appendMainLog(`[backend-runtime] importsMs=${importsDone - started} reconcileMs=${Date.now() - importsDone}`);
     return { ok: true };
   }
 

@@ -85,6 +85,7 @@ let activity = ProcessInfo.processInfo.beginActivity(
 
 // Touched only from the command queue, one request at a time.
 var ledger = ClipboardLedger()
+var pasteGate = PasteSettleGate()
 
 func elapsedMs(_ since: UInt64) -> Int {
   Int(((DispatchTime.now().uptimeNanoseconds - since) + 500_000) / 1_000_000)
@@ -120,6 +121,8 @@ func handlePaste(_ obj: [String: Any], id: Int) {
     answer["ms"] = ms
     emit(answer)
   }
+  pasteGate.wait()
+  ms["settle"] = elapsedMs(started)
   let text = obj["text"] as? String ?? ""
   if text.isEmpty { return finish("empty-text") }
   let expectedPid = Int32(truncatingIfNeeded: intField(obj, "pid", 0))
@@ -166,14 +169,17 @@ func handlePaste(_ obj: [String: Any], id: Int) {
   guard mods.cleared else { return finish("modifiers-held") }
 
   step = DispatchTime.now().uptimeNanoseconds
-  let field = focusedField()
+  guard let pid = front?.pid else { return finish("focus-changed") }
+  let field = focusedField(pid: pid)
   let expectation = verify ? field.flatMap { PasteExpectation(field: $0, text: text) } : nil
   if verify { ms["verifyBefore"] = elapsedMs(step) }
 
   step = DispatchTime.now().uptimeNanoseconds
   let pasteKey = PasteKey.current
   answer["key"] = ["code": Int(pasteKey.code), "layout": pasteKey.layout]
-  guard let pid = front?.pid, matchesFocus(field, pid: pid), FrontApp.current()?.pid == pid else {
+  let focus = PasteFocus.compare(field, focusedField(pid: pid), equal: { CFEqual($0, $1) })
+  answer["focus"] = focus.rawValue
+  guard focus != .changed, FrontApp.current()?.pid == pid else {
     return finish("focus-changed")
   }
   guard systemPasteboard.stillOwns(written, text: file == nil ? text : nil) else {
@@ -186,11 +192,7 @@ func handlePaste(_ obj: [String: Any], id: Int) {
   answer["sent"] = true
   ms["post"] = elapsedMs(step)
 
-  step = DispatchTime.now().uptimeNanoseconds
-  let settleMs = max(0, intField(obj, "settleMs", 100))
-  if settleMs > 0 { usleep(UInt32(settleMs) * 1000) }
-  ms["settle"] = elapsedMs(step)
-
+  pasteGate.posted(at: DispatchTime.now().uptimeNanoseconds, milliseconds: intField(obj, "settleMs", 100))
   if !verify {
     answer["verification"] = "skipped"
   } else if let expectation = expectation, let field = field {
@@ -227,6 +229,7 @@ func handle(_ obj: [String: Any], cmd: String) {
   case "paste":
     handlePaste(obj, id: id)
   case "clipboard-restore":
+    pasteGate.wait()
     let expected = intField(obj, "changeCount", -1)
     let verdict = ledger.restore(expected: expected, current: systemPasteboard.changeCount)
     if case .restore(let snapshot) = verdict { systemPasteboard.write(snapshot) }

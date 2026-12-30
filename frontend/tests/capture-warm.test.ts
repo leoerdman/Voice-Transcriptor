@@ -12,6 +12,7 @@ import {
   warmHoldOptionFor,
   type WarmHoldLifecycleRelease,
   decidePreRoll,
+  preRollSampleCount,
   decideWarmHold,
   decideWarmReuse,
   freezeCaptureForStop,
@@ -737,4 +738,9 @@ describe("chooseCaptureDevice with the setting off (the default since 1.6.25)", 
     expect(choice.reason).toBe("default");
     expect(choice.deviceId).toBe("");
   });
+});
+
+it("anchors the warm lead-in to the press, excluding time in the message queue", () => {
+  expect(preRollSampleCount(48000, 500, 850, 50)).toBe(62400);
+  expect(preRollSampleCount(48000, 500, 5, 10)).toBe(24000);
 });
