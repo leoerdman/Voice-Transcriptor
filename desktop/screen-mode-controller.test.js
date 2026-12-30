@@ -14,6 +14,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const vm = require("node:vm");
+const { MessageChannel } = require("node:worker_threads");
 
 const { SCREEN_START_OUTCOME, createScreenModeController } = require("./screen-mode-controller");
 const { screenModeWarningCopy } = require("./screen-mode-warnings");
@@ -185,6 +186,16 @@ function createWorld({ displays, helperReady = true, failLoad = () => false, hit
     },
     spawn() {
       const child = new EventEmitter();
+      // A real helper's open pipe keeps Node alive while an unref'ed
+      // request deadline runs. EventEmitter alone has no such handle.
+      const pipe = new MessageChannel();
+      pipe.port1.ref();
+      child.closePipe = () => {
+        pipe.port1.close();
+        pipe.port2.close();
+      };
+      child.once("exit", child.closePipe);
+      child.once("error", child.closePipe);
       child.stdin = {
         written: [],
         destroyed: false,
@@ -220,7 +231,7 @@ function createWorld({ displays, helperReady = true, failLoad = () => false, hit
       child.stdout = Object.assign(new EventEmitter(), { setEncoding() { } });
       child.stderr = Object.assign(new EventEmitter(), { setEncoding() { } });
       child.exitCode = null;
-      child.kill = () => { child.exitCode = -1; };
+      child.kill = () => { child.exitCode = -1; child.closePipe(); };
       world.children.push(child);
       if (helperReady === true) setImmediate(() => child.stdout.emit("data", '{"t":"ready"}\n'));
       else if (typeof helperReady === "function") setImmediate(() => helperReady(child));
@@ -272,6 +283,7 @@ function createWorld({ displays, helperReady = true, failLoad = () => false, hit
   world.visibleOverlays = () => world.overlays().filter((w) => w.isVisible()).length;
   world.cleanup = () => {
     world.controller.teardown();
+    for (const child of world.children) child.closePipe();
     fs.rmSync(staging, { recursive: true, force: true });
     // D1: every warning any test made the controller raise is one main
     // has copy for — a kind without copy reaches the log and nobody else.
