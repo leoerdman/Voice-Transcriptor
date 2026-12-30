@@ -357,6 +357,7 @@ test("PasteboardIO: a clipboard round trip on a private pasteboard gives back ev
     "verify the inserted words and selection, including UTF-16 offsets",
     "a transiently missing accessibility field is not a confirmed focus change",
     "only a subsequent clipboard write waits for the remainder of the chord",
+    "Electron paste uses plain command V and never retries an ambiguous press",
   ]);
 });
 

@@ -79,3 +79,22 @@ run("only a subsequent clipboard write waits for the remainder of the chord") {
   if gate.remaining(at: 41_000_000) != 60_000_000 { fail("wrong remaining time") }
   if gate.remaining(at: 101_000_001) != 0 { fail("settle exceeded deadline") }
 }
+
+run("Electron paste uses plain command V and never retries an ambiguous press") {
+  for modifiers in [1, 2, 4, 8, nil] as [Int?] {
+    if isPlainPasteShortcut("v", modifiers: modifiers) { fail("accepted another shortcut") }
+  }
+  if !isPlainPasteShortcut("V", modifiers: 0) || isPlainPasteShortcut("c", modifiers: 0) {
+    fail("wrong command")
+  }
+  var keys = 0
+  func keyboard() -> Bool { keys += 1; return true }
+  for status in [AXError.success, .cannotComplete, .failure] {
+    let result = dispatchPaste(menu: { status }, keyboard: keyboard)
+    if !result.sent || result.route != "menu" || keys != 0 { fail("duplicate after menu press") }
+  }
+  let refused = dispatchPaste(menu: { .actionUnsupported }, keyboard: keyboard)
+  if !refused.sent || keys != 1 { fail("did not fall back on refusal") }
+  let missing = dispatchPaste(menu: nil, keyboard: keyboard)
+  if !missing.sent || keys != 2 { fail("missing menu did not use keyboard") }
+}

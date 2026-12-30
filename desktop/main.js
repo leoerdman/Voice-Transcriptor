@@ -5789,6 +5789,11 @@ async function tryNativePaste(text, target, options, trace) {
     helperMs: answer?.ms || null,
     modifiers: answer?.modifiers || null,
     focus: answer?.focus || "",
+    route: answer?.route || "",
+    electron: answer?.electron ?? null,
+    webAX: answer?.webAX ?? null,
+    menuAvailable: answer?.menuAvailable ?? null,
+    menuStatus: answer?.menuStatus ?? null,
     frontPid: Number(answer?.front?.pid) || 0,
     frontBundleId: String(answer?.front?.bundleId || ""),
   };

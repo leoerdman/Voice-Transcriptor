@@ -199,6 +199,70 @@ func postCommandV(vKey: CGKeyCode, gapMs: Int) -> Bool {
   return true
 }
 
+// Electron only builds the web accessibility tree on demand. Ask while
+// recording so the editor can be inspected before dispatch, even if the
+// previous take saw only an application or a window.
+func isElectronTarget(_ pid: Int32) -> Bool {
+  guard let url = NSRunningApplication(processIdentifier: pid)?.bundleURL else { return false }
+  return FileManager.default.fileExists(atPath: url.appendingPathComponent(
+    "Contents/Frameworks/Electron Framework.framework"
+  ).path)
+}
+
+func requestWebAccessibility(_ pid: Int32) -> AXError {
+  let app = AXUIElementCreateApplication(pid)
+  AXUIElementSetMessagingTimeout(app, 0.2)
+  return AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+}
+
+// Match the standard shortcut independently of menu language and layout.
+// In AX the command modifier is implicit, and zero excludes every extra
+// modifier (including the no-command bit).
+func isPlainPasteShortcut(_ key: String?, modifiers: Int?) -> Bool {
+  key?.lowercased() == "v" && modifiers == 0
+}
+
+func electronPasteCommand(_ pid: Int32) -> AXUIElement? {
+  let deadline = DispatchTime.now().uptimeNanoseconds + 150_000_000
+  func read(_ element: AXUIElement, _ attribute: String) -> CFTypeRef? {
+    guard DispatchTime.now().uptimeNanoseconds < deadline else { return nil }
+    AXUIElementSetMessagingTimeout(element, 0.1)
+    var result: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(element, attribute as CFString, &result) == .success else { return nil }
+    return result
+  }
+  func children(_ element: AXUIElement) -> [AXUIElement] {
+    read(element, kAXChildrenAttribute) as? [AXUIElement] ?? []
+  }
+  guard let bar = read(AXUIElementCreateApplication(pid), kAXMenuBarAttribute),
+        CFGetTypeID(bar) == AXUIElementGetTypeID() else { return nil }
+  for top in children(bar as! AXUIElement).dropFirst() {
+    guard let menu = children(top).first else { continue }
+    for item in children(menu) {
+      guard let key = read(item, kAXMenuItemCmdCharAttribute) as? String,
+            isPlainPasteShortcut(key, modifiers: (read(item, kAXMenuItemCmdModifiersAttribute) as? NSNumber)?.intValue),
+            (read(item, kAXEnabledAttribute) as? Bool) == true else { continue }
+      return item
+    }
+  }
+  return nil
+}
+
+// A timed-out AXPress may still execute. Only a definite refusal permits
+// switching to the keyboard. A successful press still needs verification.
+func dispatchPaste(menu: (() -> AXError)?, keyboard: () -> Bool) -> (route: String, error: AXError?, sent: Bool) {
+  if let press = menu {
+    let status = press()
+    switch status {
+    case .actionUnsupported, .invalidUIElement, .notImplemented:
+      return ("keyboard", status, keyboard())
+    default:
+      return ("menu", status, true)
+    }
+  }
+  return ("keyboard", nil, keyboard())
+}
+
 // MARK: - Verification
 
 // Keep the AX identity across the chord. Comparing unrelated fields

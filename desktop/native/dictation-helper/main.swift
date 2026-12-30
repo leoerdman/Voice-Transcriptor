@@ -170,6 +170,13 @@ func handlePaste(_ obj: [String: Any], id: Int) {
 
   step = DispatchTime.now().uptimeNanoseconds
   guard let pid = front?.pid else { return finish("focus-changed") }
+  let electron = file == nil && isElectronTarget(pid)
+  if electron {
+    answer["webAX"] = requestWebAccessibility(pid).rawValue
+  }
+  let menu = electron ? electronPasteCommand(pid) : nil
+  answer["electron"] = electron
+  answer["menuAvailable"] = menu != nil
   let field = focusedField(pid: pid)
   let expectation = verify ? field.flatMap { PasteExpectation(field: $0, text: text) } : nil
   if verify { ms["verifyBefore"] = elapsedMs(step) }
@@ -185,7 +192,18 @@ func handlePaste(_ obj: [String: Any], id: Int) {
   guard systemPasteboard.stillOwns(written, text: file == nil ? text : nil) else {
     return finish("clipboard-changed")
   }
-  guard postCommandV(vKey: pasteKey.code, gapMs: max(0, intField(obj, "gapMs", 15))) else {
+  let dispatched = dispatchPaste(menu: menu.map { item in
+    { AXUIElementPerformAction(item, kAXPressAction as CFString) }
+  }) {
+    guard FrontApp.current()?.pid == pid,
+          systemPasteboard.stillOwns(written, text: file == nil ? text : nil) else { return false }
+    return postCommandV(vKey: pasteKey.code, gapMs: max(0, intField(obj, "gapMs", 15)))
+  }
+  answer["route"] = dispatched.route
+  if let error = dispatched.error { answer["menuStatus"] = error.rawValue }
+  guard dispatched.sent else {
+    if FrontApp.current()?.pid != pid { return finish("focus-changed") }
+    if systemPasteboard.changeCount != written { return finish("clipboard-changed") }
     answer["reverted"] = revertWrite(written)
     return finish("post-failed")
   }
@@ -225,6 +243,9 @@ func handle(_ obj: [String: Any], cmd: String) {
     let started = DispatchTime.now().uptimeNanoseconds
     let snapshot = systemPasteboard.snapshot()
     ledger.prepare(snapshot)
+    if let front = FrontApp.current(), isElectronTarget(front.pid) {
+      _ = requestWebAccessibility(front.pid)
+    }
     emit(["t": "clipboard-prepare", "id": id, "changeCount": snapshot.changeCount, "ms": elapsedMs(started)])
   case "paste":
     handlePaste(obj, id: id)
