@@ -3,6 +3,19 @@
 All notable changes to Transcriptor are documented here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.6.49] - 2026-12-30
+
+### Fixed
+
+- On macOS, a temporary gap in Accessibility data no longer cancels a paste. If insertion cannot be confirmed, Transcriptor warns you and skips auto-send.
+- A timed-out dictation no longer puts an earlier transcript on the clipboard.
+- Warm recordings use the time of the shortcut press to keep the first words when the interface is busy.
+- Live transcription skips redundant recovery requests for trailing silence already processed by the speech service.
+
+### Changed
+
+- Paste verification starts immediately on macOS. Only a subsequent clipboard write waits for the previous paste to settle.
+
 ## [1.6.48] - 2026-12-30
 
 ### Added
