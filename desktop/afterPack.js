@@ -258,7 +258,9 @@ exports.default = async function afterPack(context) {
   // invalidates those hashes → verify --deep --strict fails.
   // Signing first means osx-sign's envelope hashes the final signed
   // bytes of every runtime file.
+  const { Arch } = require("electron-builder");
   const { runtimeRoot } = preSignRuntimeBinaries({
+    targetArch: Arch[context.arch],
     appPath,
     identity,
     entitlements: inheritEntitlements,

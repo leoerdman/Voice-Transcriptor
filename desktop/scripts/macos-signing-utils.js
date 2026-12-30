@@ -67,7 +67,7 @@ function classifyMacho(filePath) {
       if (thinMagic !== 0xfeedfacf && thinMagic !== 0xfeedface) return "macho-other";
       const filetype = thinHdr.readUInt32LE(12);
       if (filetype === 2) return "executable";
-      if (filetype === 6 || filetype === 8) return "dylib";
+      if (filetype === 6 || filetype === 8) return "universal-dylib";
       return "macho-other";
     }
     return "non-macho";
@@ -503,7 +503,14 @@ function normalizeMacPrivacyUsageDescriptions(appPath, { extendInfo, log = conso
   log(`[macos-signing] Normalized macOS privacy usage descriptions in ${infoPlist}`);
 }
 
-function preSignRuntimeBinaries({ appPath, identity, entitlements, timestampArg = "--timestamp", log = console.log }) {
+// Work on the staged bundle only, before codesign seals nested binaries.
+// Universal Python wheels can include a full Intel build even on arm64.
+function thinRuntimeLibrary(file, targetArch, run = execFileSync) {
+  if (targetArch !== "arm64") return;
+  run("/usr/bin/lipo", [file, "-thin", targetArch, "-output", file]);
+}
+
+function preSignRuntimeBinaries({ appPath, targetArch, identity, entitlements, timestampArg = "--timestamp", log = console.log }) {
   const runtimeRoot = path.join(appPath, "Contents", "Resources", "runtime");
   if (!existsSync(runtimeRoot)) {
     return { runtimeRoot, signedCount: 0, execCount: 0, dylibCount: 0 };
@@ -563,7 +570,12 @@ function preSignRuntimeBinaries({ appPath, identity, entitlements, timestampArg 
     if (!st.isFile()) return;
     const kind = classifyMacho(entryPath);
     if (kind === "non-macho" || kind === "macho-other") return;
-    signOne(entryPath, kind);
+    if (kind === "universal-dylib") {
+      thinRuntimeLibrary(entryPath, targetArch);
+      signOne(entryPath, "dylib");
+    } else {
+      signOne(entryPath, kind);
+    }
   });
   log(
     `[macos-signing] Pre-signed ${signedCount} runtime binaries ` +
@@ -589,4 +601,5 @@ module.exports = {
   runtimeSignArgs,
   selfSignedEntitlementsPath,
   shouldIgnoreOsxSignPath,
+  thinRuntimeLibrary,
 };

@@ -36,7 +36,10 @@ function runProbe(env = {}) {
   });
   const line = String(r.stdout || "").split("\n").find((l) => l.startsWith("PROBE "));
   assert.ok(line, `probe printed no verdict (status=${r.status} signal=${r.signal})\n${r.stderr}`);
-  return JSON.parse(line.slice("PROBE ".length));
+  const verdict = JSON.parse(line.slice("PROBE ".length));
+  assert.equal(verdict.shown, false, "the recovery fixture must remain hidden");
+  assert.equal(verdict.paintedBefore, true, "the hidden page must paint before the crash");
+  return verdict;
 }
 
 test("a crashed page is loaded again once its backend serves, and paints", { skip }, () => {

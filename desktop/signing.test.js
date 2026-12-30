@@ -26,6 +26,7 @@ const {
   isDeveloperIdIdentity,
   resolveSigningPlan,
   runtimeSignArgs,
+  thinRuntimeLibrary,
   selfSignedEntitlementsPath,
 } = require("./scripts/macos-signing-utils");
 
@@ -317,4 +318,17 @@ test("afterPack runs the helper check for every mac flavour, before signing", ()
   assert.ok(check < afterPack.indexOf("if (isMas) {"), "before the MAS branch returns");
   assert.ok(check < afterPack.indexOf("preSignRuntimeBinaries({"), "before the runtime is signed");
   assert.match(afterPack, /for \(const helper of nativeHelpers\)[\s\S]*"--verify", "--strict", "--verbose=2", helper/);
+});
+
+test("only arm64 packages thin universal libraries before signing", () => {
+  const calls = [];
+  const run = (...args) => calls.push(args);
+  const file = "/staged app/runtime/python/lib.so";
+  for (const arch of [undefined, "universal", "x64", "arm64"]) {
+    thinRuntimeLibrary(file, arch, run);
+  }
+  assert.deepEqual(calls, [["/usr/bin/lipo", [file, "-thin", "arm64", "-output", file]]]);
+  assert.throws(() => thinRuntimeLibrary(file, "arm64", () => {
+    throw new Error("missing slice");
+  }), /missing slice/);
 });

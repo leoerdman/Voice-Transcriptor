@@ -20,6 +20,9 @@ const { app, BrowserWindow } = require("electron");
 const { createWindowLiveness } = require("../../window-liveness");
 const { createBackendServing, loadWhenServing } = require("../../backend-serving");
 
+// The integration test must never activate Electron or claim a Dock slot.
+if (process.platform === "darwin") app.setActivationPolicy("accessory");
+
 const MARK = "rgb(0, 200, 0)";
 const PAGE = `<!doctype html><meta charset="utf-8"><title>probe</title>
 <body style="margin:0;background:${MARK}"><script>window.__probeEpoch = Date.now();</script></body>`;
@@ -86,7 +89,14 @@ app.whenReady().then(async () => {
   const url = `http://127.0.0.1:${port}/`;
   let backendUp = true;
 
-  const win = new BrowserWindow({ width: 200, height: 120, x: 0, y: 0, show: true, webPreferences: { sandbox: true } });
+  // Chromium paints an initially hidden window, so capturePage can still
+  // verify actual pixels before and after the simulated renderer crash.
+  const win = new BrowserWindow({
+    width: 200, height: 120, show: false, focusable: false, skipTaskbar: true,
+    webPreferences: { sandbox: true },
+  });
+  result.shown = win.isVisible();
+  win.on("show", () => { result.shown = true; });
   const liveness = createWindowLiveness({ log: (l) => result.logs.push(l), isQuitting: () => false });
   if (process.env.PROBE_NO_RECOVERY !== "1") {
     liveness.watch(win, {
