@@ -129,12 +129,7 @@ function isLinuxPasteSuccess({ ok }) {
 }
 
 /**
- * What the macOS script's verification suffix says. Three answers, not
- * two, because "this app exposes no readable value" and "the reads
- * landed but the growth did not match" mean opposite things to
- * paste-verification-policy.js: the first is a permanent property of the
- * target and may switch the reads off; the second is inconclusive and
- * must not.
+ * Distinguish unavailable AX data from an unexpected length for diagnostics.
  */
 const MAC_VERIFICATION = Object.freeze({
   /** The element grew by exactly the pasted length. */

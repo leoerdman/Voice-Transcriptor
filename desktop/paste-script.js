@@ -24,8 +24,7 @@
 // macOS 27, AXValue and AXNumberOfCharacters of its focused element
 // both fail immediately with -1728 — so for those apps every paste is
 // reported ":unverified" and the reads are pure cost.
-// desktop/paste-verification-policy.js is the memory that stops paying
-// that cost; this module is what it switches off.
+// Readability varies by focused field, so each paste gets a fresh check.
 //
 // The read bound was also, until now, fiction. `with timeout of N
 // second` bounds an Apple Event sent BY the enclosing statement, and the
@@ -461,26 +460,7 @@ function axVerificationHandlers() {
       return axLen
     end axAwaitPasteGrowth
 
-    -- Three distinguishable answers, because they mean different things
-    -- to desktop/paste-verification-policy.js:
-    --
-    --   :verified    both reads landed and the element grew by exactly
-    --                the pasted length.
-    --   :unreadable  a read returned -1 — this target does not expose an
-    --                inspectable value at all (measured: the Claude
-    --                desktop app fails both AXValue and
-    --                AXNumberOfCharacters with -1728). Verification here
-    --                is IMPOSSIBLE, not failed, and repeating it is pure
-    --                cost — this is the outcome that may switch the
-    --                reads off for the app.
-    --   :unverified  both reads landed but the growth did not match. The
-    --                paste happened (the ladder has its own verdict for
-    --                whether it did not); the element simply did not end
-    --                up the length we predicted — the target rewrote the
-    --                text, the poll bound expired, focus moved. That is
-    --                inconclusive, and it must NOT count towards
-    --                switching verification off, or a target that is
-    --                merely slow gets treated like one that is mute.
+    -- Keep missing AX data distinct from an unexpected length.
     on pasteVerifiedTag(beforeLen, afterLen, pastedTextLen)
       if beforeLen is -1 or afterLen is -1 then return ":unreadable"
       if (afterLen - beforeLen) is equal to pastedTextLen then return ":verified"

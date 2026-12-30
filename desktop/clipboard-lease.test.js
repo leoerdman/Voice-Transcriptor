@@ -84,10 +84,9 @@ test("main.js: only the paste ladder writes the transcript, after snapshotting, 
   assert.match(ladder, /finally \{[\s\S]*clipboardLease\.settle\(\)/);
 });
 
-// OPTIMIZATION.md 1.5: the restore no longer waits for a verified paste.
-test("macOS puts the clipboard back after any sent paste; Windows/Linux only after a verified one", () => {
-  assert.deepEqual(clipboardRestoreDecision({ platform: "darwin", verified: false }), { restore: true, reason: "sent" });
-  assert.deepEqual(clipboardRestoreDecision({ platform: "darwin", verified: null }), { restore: true, reason: "sent" });
+test("only verified pastes restore the clipboard", () => {
+  assert.equal(clipboardRestoreDecision({ platform: "darwin", verified: false }).restore, false);
+  assert.equal(clipboardRestoreDecision({ platform: "darwin", verified: null }).restore, false);
   assert.deepEqual(clipboardRestoreDecision({ platform: "darwin", verified: true }), { restore: true, reason: "verified" });
   for (const platform of ["win32", "linux"]) {
     assert.equal(clipboardRestoreDecision({ platform, verified: false }).restore, false);

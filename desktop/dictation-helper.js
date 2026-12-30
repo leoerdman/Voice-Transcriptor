@@ -262,13 +262,6 @@ function nativePasteRequest({ text, pid = 0, verify = false, modifierPlan = null
   };
 }
 
-/** The helper's verification verdict, as the verification policy counts it. */
-const VERIFICATION_TO_POLICY = Object.freeze({
-  verified: "verified",
-  unreadable: "unreadable",
-  unverified: "inconclusive",
-});
-
 /**
  * What one `paste` answer means for the ladder:
  *   * success  — ⌘V is out; the clipboard restore is scheduled by count.
@@ -288,6 +281,9 @@ function interpretNativePaste(answer) {
   if (answer.t === LOST) {
     return { kind: "lost", reason: answer.reason === "exit" ? "native-paste-helper-exited" : "native-paste-unanswered" };
   }
+  if (["clipboard-changed", "focus-changed", "modifiers-held"].includes(answer.reason)) {
+    return { kind: "blocked", reason: answer.reason };
+  }
   if (answer.ok && answer.sent) {
     const verification = String(answer.verification || "skipped");
     return {
@@ -295,7 +291,6 @@ function interpretNativePaste(answer) {
       reason: "OK:native-paste",
       verified: verification === "verified",
       verification,
-      policyOutcome: VERIFICATION_TO_POLICY[verification] || null,
       changeCount: Number.isInteger(answer.changeCount) ? answer.changeCount : null,
     };
   }

@@ -163,18 +163,22 @@ func handlePaste(_ obj: [String: Any], id: Int) {
   )
   ms["modifiers"] = elapsedMs(step)
   answer["modifiers"] = ["cleared": mods.cleared, "flags": mods.flags, "waitedMs": mods.waitedMs]
-  if mods.waitedMs > 0 && expectedPid > 0 && FrontApp.current()?.pid != expectedPid {
-    answer["reverted"] = revertWrite(written)
-    return finish("front-mismatch")
-  }
+  guard mods.cleared else { return finish("modifiers-held") }
 
   step = DispatchTime.now().uptimeNanoseconds
-  let before = verify ? focusedTextLength() : nil
+  let field = focusedField()
+  let expectation = verify ? field.flatMap { PasteExpectation(field: $0, text: text) } : nil
   if verify { ms["verifyBefore"] = elapsedMs(step) }
 
   step = DispatchTime.now().uptimeNanoseconds
   let pasteKey = PasteKey.current
   answer["key"] = ["code": Int(pasteKey.code), "layout": pasteKey.layout]
+  guard let pid = front?.pid, matchesFocus(field, pid: pid), FrontApp.current()?.pid == pid else {
+    return finish("focus-changed")
+  }
+  guard systemPasteboard.stillOwns(written, text: file == nil ? text : nil) else {
+    return finish("clipboard-changed")
+  }
   guard postCommandV(vKey: pasteKey.code, gapMs: max(0, intField(obj, "gapMs", 15))) else {
     answer["reverted"] = revertWrite(written)
     return finish("post-failed")
@@ -189,10 +193,9 @@ func handlePaste(_ obj: [String: Any], id: Int) {
 
   if !verify {
     answer["verification"] = "skipped"
-  } else if let before = before {
+  } else if let expectation = expectation, let field = field {
     step = DispatchTime.now().uptimeNanoseconds
-    let growth = awaitPasteGrowth(before: before, expected: (text as NSString).length, pollMs: 25, polls: 8)
-    answer["verification"] = growth.verdict
+    answer["verification"] = expectation.verify(field: field, pid: pid)
     ms["verifyAfter"] = elapsedMs(step)
   } else {
     answer["verification"] = "unreadable"

@@ -41,8 +41,8 @@
 //
 // It is one of THREE modules on the paste path, and they do not overlap:
 // this one decides IF we may paste at all and how long the ladder may
-// spend, desktop/paste-verification-policy.js decides whether a paste is
-// worth VERIFYING, and desktop/paste-result.js decides what one
+// spend, desktop/paste-verification-policy.js decides whether to
+// allow auto-send, and desktop/paste-result.js decides what one
 // attempt's output MEANS.
 
 /** The four capability states. Platform-agnostic. */

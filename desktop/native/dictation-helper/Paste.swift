@@ -21,6 +21,12 @@ struct PasteboardIO {
 
   var changeCount: Int { board.changeCount }
 
+  func stillOwns(_ count: Int, text: String?) -> Bool {
+    guard changeCount == count else { return false }
+    if let text = text, board.string(forType: .string) != text { return false }
+    return changeCount == count
+  }
+
   func snapshot() -> PasteboardSnapshot {
     let count = board.changeCount
     let items = (board.pasteboardItems ?? []).map { item -> PasteboardSnapshot.Item in
@@ -122,8 +128,7 @@ let modifierMask: CGEventFlags = [.maskCommand, .maskAlternate, .maskControl, .m
 
 /// Waits until the user's own modifier keys are up (the paste-last hotkey
 /// fires while its chord is still held, and ⌘V would reach the target as
-/// ⌘⌥⇧V), polling the combined session state; gives up at the deadline and
-/// pastes anyway — a stuck flag must not swallow the transcript.
+/// ⌘⌥⇧V), polling the combined session state; reports held keys at the deadline.
 func awaitModifierRelease(deadlineMs: Int, pollMs: Int) -> (cleared: Bool, flags: UInt64, waitedMs: Int) {
   let started = DispatchTime.now().uptimeNanoseconds
   let interval = UInt32(max(1, pollMs)) * 1000
@@ -171,10 +176,9 @@ func postCommandV(vKey: CGKeyCode, gapMs: Int) -> Bool {
 
 // MARK: - Verification
 
-/// The focused element's text length, in UTF-16 units (what AX counts),
-/// or nil when the target exposes none. Each AX call is bounded at
-/// 0.25 s: an app whose accessibility hangs must not hold the paste.
-func focusedTextLength() -> Int? {
+// Keep the AX identity across the chord. Comparing unrelated fields
+// can report a coincidental length match after focus moved.
+func focusedField() -> AXUIElement? {
   let system = AXUIElementCreateSystemWide()
   AXUIElementSetMessagingTimeout(system, 0.25)
   var focused: CFTypeRef?
@@ -182,29 +186,73 @@ func focusedTextLength() -> Int? {
         let element = focused, CFGetTypeID(element) == AXUIElementGetTypeID() else { return nil }
   let field = element as! AXUIElement
   AXUIElementSetMessagingTimeout(field, 0.25)
-  var count: CFTypeRef?
-  if AXUIElementCopyAttributeValue(field, kAXNumberOfCharactersAttribute as CFString, &count) == .success,
-     let number = count as? NSNumber {
-    return number.intValue
-  }
-  var value: CFTypeRef?
-  if AXUIElementCopyAttributeValue(field, kAXValueAttribute as CFString, &value) == .success,
-     let text = value as? String {
-    return (text as NSString).length
-  }
-  return nil
+  return field
 }
 
-/// After the chord: did the focused element grow by exactly the pasted
-/// length? The chord is delivered asynchronously, so the length is polled
-/// for a short while instead of read once.
-func awaitPasteGrowth(before: Int, expected: Int, pollMs: Int, polls: Int) -> (verdict: String, after: Int?) {
-  var after: Int? = nil
-  for attempt in 0..<max(1, polls) {
-    if attempt > 0 { usleep(UInt32(max(1, pollMs)) * 1000) }
-    after = focusedTextLength()
-    guard let now = after else { return ("unreadable", nil) }
-    if now - before == expected { return ("verified", now) }
+func matchesFocus(_ original: AXUIElement?, pid: Int32) -> Bool {
+  guard let current = focusedField() else { return original == nil }
+  var owner: pid_t = 0
+  guard let original = original, CFEqual(original, current),
+        AXUIElementGetPid(current, &owner) == .success else { return false }
+  return owner == pid
+}
+
+func fieldText(_ field: AXUIElement) -> String? {
+  var value: CFTypeRef?
+  guard AXUIElementCopyAttributeValue(field, kAXValueAttribute as CFString, &value) == .success else { return nil }
+  return value as? String
+}
+
+struct PasteExpectation {
+  let before: String
+  let text: String
+  let expected: String?
+
+  init(before: String, text: String, selection: NSRange?) {
+    self.before = before
+    self.text = text
+    expected = selection.map { (before as NSString).replacingCharacters(in: $0, with: text) }
   }
-  return ("unverified", after)
+
+  init?(field: AXUIElement, text: String) {
+    guard let before = fieldText(field) else { return nil }
+    let size = before.utf16.count
+    var raw: CFTypeRef?
+    var range = CFRange()
+    var selection: NSRange?
+    if AXUIElementCopyAttributeValue(field, kAXSelectedTextRangeAttribute as CFString, &raw) == .success,
+       let raw = raw, CFGetTypeID(raw) == AXValueGetTypeID(),
+       AXValueGetValue(raw as! AXValue, .cfRange, &range),
+       range.location >= 0, range.location <= size, range.length >= 0, range.length <= size - range.location {
+      selection = NSRange(location: range.location, length: range.length)
+    }
+    self.init(before: before, text: text, selection: selection)
+  }
+
+  func matches(_ actual: String) -> Bool {
+    guard before != actual else { return false }
+    if let expected = expected { return expected == actual }
+    // Without a caret offset, require an insertion that preserves both
+    // sides of the old value. Equal length alone could be another paste.
+    let old = before as NSString
+    let new = actual as NSString
+    guard new.length == old.length + text.utf16.count else { return false }
+    var start = 0
+    while start < old.length && old.character(at: start) == new.character(at: start) { start += 1 }
+    var end = old.length
+    while end > 0 && old.character(at: end - 1) == new.character(at: end - 1 + text.utf16.count) { end -= 1 }
+    guard end <= start else { return false }
+    let region = NSRange(location: end, length: start - end + text.utf16.count)
+    return new.range(of: text, options: .literal, range: region).location != NSNotFound
+  }
+
+  func verify(field: AXUIElement, pid: Int32) -> String {
+    for attempt in 0..<8 {
+      if attempt > 0 { usleep(25_000) }
+      guard matchesFocus(field, pid: pid) else { return "unverified" }
+      guard let actual = fieldText(field) else { return "unreadable" }
+      if matches(actual) { return "verified" }
+    }
+    return "unverified"
+  }
 }

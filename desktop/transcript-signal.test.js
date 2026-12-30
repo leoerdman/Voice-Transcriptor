@@ -137,3 +137,30 @@ test("main.js hands the user the paste text, not the comparison form", () => {
     assert.doesNotMatch(src, /normalizeTranscriptText\(/, name);
   }
 });
+
+test("timeout and paste-last never substitute a previous take for the current one", async () => {
+  const vm = require("node:vm");
+  const writes = [];
+  const context = vm.createContext({
+    ...require("./transcript-signal"),
+    ...require("./recording-status"),
+    hasSessionTake: true, pendingTranscriptionCount: 1, lastTranscriptText: "old",
+    clipboard: { writeText: text => writes.push(text) },
+    saveLastTranscriptToDisk: () => {}, traceStep: () => {}, textDigest: () => "",
+    pasteLastAccelerator: () => "Option+Shift+V",
+    queryRendererState: async () => ({ finishedText: "old" }),
+    loadLastTranscriptFromDisk: () => "old",
+  });
+  for (const name of ["handlePostStopTranscriptTimeout", "getLatestTranscriptText"]) {
+    vm.runInContext(topLevelFunctionSource(name), context);
+  }
+  assert.equal(await context.getLatestTranscriptText(), "");
+  context.lastTranscriptText = "";
+  await context.handlePostStopTranscriptTimeout({}, "");
+  assert.deepEqual(writes, []);
+  context.pendingTranscriptionCount = 0;
+  assert.equal(await context.getLatestTranscriptText(), "");
+  await context.handlePostStopTranscriptTimeout({}, "new");
+  assert.deepEqual(writes, ["new"]);
+  assert.equal(await context.getLatestTranscriptText(), "new");
+});

@@ -1,17 +1,11 @@
 "use strict";
 
-// Executable specification for "stop paying for a verification this app
-// can never give us" (BUGS_AUDIT §6.6, hotfix A3).
-
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 
 const {
-  UNVERIFIED_STREAK_LIMIT,
-  REPROBE_AFTER_SKIPS,
-  PASTE_VERIFICATION_OUTCOME: OUTCOME,
+  pasteDisposition,
   pasteVerificationKey,
-  createPasteVerificationPolicy,
   summarizeAxReadTrace,
 } = require("./paste-verification-policy");
 
@@ -23,136 +17,15 @@ test("the key prefers a bundle id and falls back to the app name", () => {
   assert.equal(pasteVerificationKey(), "");
 });
 
-test("verification is attempted until two consecutive unreadable outcomes", () => {
-  const policy = createPasteVerificationPolicy();
-  assert.equal(UNVERIFIED_STREAK_LIMIT, 2);
-  assert.equal(policy.shouldAttemptVerification("claude"), true);
-  policy.recordOutcome("claude", OUTCOME.UNREADABLE);
-  assert.equal(policy.shouldAttemptVerification("claude"), true, "one is not a pattern");
-  policy.recordOutcome("claude", OUTCOME.UNREADABLE);
-  assert.equal(policy.shouldAttemptVerification("claude"), false, "two in a row is");
-});
-
-test("switching off is per target, not global", () => {
-  const policy = createPasteVerificationPolicy();
-  policy.recordOutcome("claude", OUTCOME.UNREADABLE);
-  policy.recordOutcome("claude", OUTCOME.UNREADABLE);
-  assert.equal(policy.shouldAttemptVerification("claude"), false);
-  assert.equal(policy.shouldAttemptVerification("textedit"), true);
-});
-
-test("a verified outcome resets the memory", () => {
-  const policy = createPasteVerificationPolicy();
-  policy.recordOutcome("notes", OUTCOME.UNREADABLE);
-  policy.recordOutcome("notes", OUTCOME.VERIFIED);
-  policy.recordOutcome("notes", OUTCOME.UNREADABLE);
-  assert.equal(policy.shouldAttemptVerification("notes"), true, "the streak restarted");
-  assert.equal(policy.stateFor("notes").unverifiedStreak, 1);
-});
-
-test("a failed paste neither counts toward the streak nor clears it", () => {
-  // The ladder failed before anything could be read. That is a fact
-  // about the paste, not about whether this app is verifiable.
-  const policy = createPasteVerificationPolicy();
-  policy.recordOutcome("mail", OUTCOME.UNREADABLE);
-  policy.recordOutcome("mail", OUTCOME.ERROR);
-  assert.equal(policy.stateFor("mail").unverifiedStreak, 1);
-  assert.equal(policy.shouldAttemptVerification("mail"), true);
-  policy.recordOutcome("mail", OUTCOME.UNREADABLE);
-  assert.equal(policy.shouldAttemptVerification("mail"), false);
-});
-
-test("the switch-off is announced exactly once per target", () => {
-  const disabled = [];
-  const policy = createPasteVerificationPolicy({ onDisable: (state) => disabled.push(state) });
-  for (let i = 0; i < 6; i += 1) policy.recordOutcome("claude", OUTCOME.UNREADABLE);
-  assert.equal(disabled.length, 1, "one log line, not one per paste");
-  assert.equal(disabled[0].key, "claude");
-  assert.equal(disabled[0].limit, 2);
-  assert.equal(disabled[0].unverifiedStreak, 2);
-});
-
-test("a throwing onDisable can never break a paste", () => {
-  const policy = createPasteVerificationPolicy({
-    onDisable: () => {
-      throw new Error("log volume full");
-    },
-  });
-  policy.recordOutcome("claude", OUTCOME.UNREADABLE);
-  policy.recordOutcome("claude", OUTCOME.UNREADABLE);
-  assert.equal(policy.shouldAttemptVerification("claude"), false);
-});
-
-test("an unattributable outcome disables nothing", () => {
-  const policy = createPasteVerificationPolicy();
-  assert.equal(policy.recordOutcome("", OUTCOME.UNREADABLE), null);
-  policy.recordOutcome("", OUTCOME.UNREADABLE);
-  assert.equal(policy.shouldAttemptVerification(""), true);
-});
-
-test("the limit is configurable and never below one", () => {
-  const one = createPasteVerificationPolicy({ limit: 1 });
-  one.recordOutcome("claude", OUTCOME.UNREADABLE);
-  assert.equal(one.shouldAttemptVerification("claude"), false);
-  const zero = createPasteVerificationPolicy({ limit: 0 });
-  assert.equal(zero.stateFor("claude").limit, UNVERIFIED_STREAK_LIMIT);
-});
-
-test("an inconclusive outcome is not evidence and never switches anything off", () => {
-  // The reads landed; the length simply did not grow by what we
-  // predicted (the target rewrote the text, focus moved, the poll bound
-  // expired). While the after-read was being taken BEFORE the paste had
-  // landed this was the outcome for every paste into every app, and it
-  // switched verification off everywhere after two pastes — taking the
-  // user's clipboard restore with it, because that gate only opens for a
-  // verified paste.
-  const policy = createPasteVerificationPolicy();
-  for (let i = 0; i < 10; i += 1) policy.recordOutcome("slack", OUTCOME.INCONCLUSIVE);
-  assert.equal(policy.shouldAttemptVerification("slack"), true);
-  assert.equal(policy.stateFor("slack").unverifiedStreak, 0);
-
-  // It does not clear a streak either: an app that has already gone
-  // silent twice stays switched off.
-  const other = createPasteVerificationPolicy();
-  other.recordOutcome("claude", OUTCOME.UNREADABLE);
-  other.recordOutcome("claude", OUTCOME.INCONCLUSIVE);
-  assert.equal(other.stateFor("claude").unverifiedStreak, 1);
-  other.recordOutcome("claude", OUTCOME.UNREADABLE);
-  assert.equal(other.shouldAttemptVerification("claude"), false);
-});
-
-test("stateFor reports a target nothing is known about", () => {
-  const policy = createPasteVerificationPolicy();
-  assert.deepEqual(policy.stateFor("finder"), {
-    key: "finder",
-    unverifiedStreak: 0,
-    disabled: false,
-    limit: 2,
-    skipped: 0,
-  });
-});
-
-test("a switched-off app is probed again every REPROBE_AFTER_SKIPS-th paste, and only that app", () => {
-  const policy = createPasteVerificationPolicy({ reprobeAfter: 3 });
-  policy.recordOutcome("com.anthropic.claudefordesktop", OUTCOME.UNREADABLE);
-  policy.recordOutcome("com.anthropic.claudefordesktop", OUTCOME.UNREADABLE);
-  const asked = [1, 2, 3, 4, 5, 6].map(() => policy.shouldAttemptVerification("com.anthropic.claudefordesktop"));
-  assert.deepEqual(asked, [false, false, true, false, false, true]);
-  // Another app is untouched by the first one's verdict.
-  assert.equal(policy.shouldAttemptVerification("com.apple.textedit"), true);
-  // The probe found it readable now: back on for good.
-  policy.recordOutcome("com.anthropic.claudefordesktop", OUTCOME.VERIFIED);
-  assert.equal(policy.shouldAttemptVerification("com.anthropic.claudefordesktop"), true);
-  assert.equal(policy.stateFor("com.anthropic.claudefordesktop").disabled, false);
-});
-
-test("the default re-probe interval is the exported constant", () => {
-  const policy = createPasteVerificationPolicy();
-  policy.recordOutcome("claude", OUTCOME.UNREADABLE);
-  policy.recordOutcome("claude", OUTCOME.UNREADABLE);
-  let probes = 0;
-  for (let i = 0; i < REPROBE_AFTER_SKIPS * 2; i++) if (policy.shouldAttemptVerification("claude")) probes++;
-  assert.equal(probes, 2);
+test("unconfirmed macOS dispatch never authorizes sending", () => {
+  const { RECORDING_STATUS_KIND: K } = require("./recording-status");
+  for (const result of [{ ok: false }, { ok: true }, { ok: true, verified: false }, { ok: true, attachment: true }]) {
+    const delivery = pasteDisposition(result, "darwin");
+    assert.equal(delivery.kind, K.WARN);
+    assert.equal(delivery.allowSend, false);
+  }
+  assert.equal(pasteDisposition({ ok: true, verified: true }, "darwin").allowSend, true);
+  assert.equal(pasteDisposition({ ok: true }, "win32").allowSend, true);
 });
 
 // ── AX read timings ───────────────────────────────────────────────────

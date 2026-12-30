@@ -45,7 +45,7 @@ const { floatingWindowOptions, spanAllWorkspaces } = require("./floating-window"
 // SSOT for "did this paste attempt actually succeed, and is it verified
 // enough to trust restoring the clipboard afterward" (BUGS_AUDIT
 // 2026-09-03 §6.1/§6.4/§6.6) — unit-tested by desktop/paste-result.test.js.
-const { MAC_VERIFICATION, evaluatePasteOutcome } = require("./paste-result");
+const { evaluatePasteOutcome } = require("./paste-result");
 // SSOT for the AppleScript the macOS paste runs, in both its verifying
 // and non-verifying shape, and for escaping anything interpolated into
 // an AppleScript — unit-tested by desktop/paste-script.test.js.
@@ -65,27 +65,11 @@ const {
   PWSH_PASTE_OK,
   PASTE_ERR_ACTIVATE,
 } = require("./paste-protocol");
-// SSOT for "is it worth verifying a paste into THIS app" — the per-target
-// memory that stops paying for accessibility reads an app can never
-// answer (BUGS_AUDIT 2026-09-03 §6.6) — unit-tested by
-// desktop/paste-verification-policy.test.js.
 const {
-  PASTE_VERIFICATION_OUTCOME,
   pasteVerificationKey,
-  createPasteVerificationPolicy,
+  pasteDisposition,
   summarizeAxReadTrace,
 } = require("./paste-verification-policy");
-
-// What the script's verification suffix teaches the policy. Only
-// ":unreadable" — a read that returned nothing at all — is evidence that
-// this app cannot be verified; ":unverified" (reads landed, growth did
-// not match) is inconclusive and changes nothing.
-const MAC_VERIFICATION_TO_POLICY_OUTCOME = Object.freeze({
-  [MAC_VERIFICATION.VERIFIED]: PASTE_VERIFICATION_OUTCOME.VERIFIED,
-  [MAC_VERIFICATION.UNREADABLE]: PASTE_VERIFICATION_OUTCOME.UNREADABLE,
-  [MAC_VERIFICATION.UNVERIFIED]: PASTE_VERIFICATION_OUTCOME.INCONCLUSIVE,
-  [MAC_VERIFICATION.NONE]: PASTE_VERIFICATION_OUTCOME.ERROR,
-});
 // SSOT for "can this machine paste at all right now" (the stale
 // post-update Accessibility grant that AXIsProcessTrusted still reports
 // as trusted), for the retry/timeout budget the paste ladder spends, and
@@ -600,6 +584,7 @@ let shortcutToggleInFlight = false;
 let recordingStopInFlight = false;
 let pasteShortcutInFlight = false;
 let lastTranscriptText = "";
+let hasSessionTake = false;
 let traceCounter = 0;
 // When the user last asked for the window, cleared when focus lands. The
 // distance to the focus event is the latency the user actually perceives.
@@ -3982,21 +3967,6 @@ function saveLastTranscriptToDisk(text) {
 // scripts it protects, so the escaping and the largest consumer of it
 // cannot drift apart. It is required at the top of this file.
 
-/**
- * Process-wide memory of which apps are worth verifying a paste into.
- * The decisions are pure (./paste-verification-policy); the one log line
- * per app that is switched off is the only side effect, and it belongs
- * here.
- */
-const pasteVerificationPolicy = createPasteVerificationPolicy({
-  onDisable: ({ key, limit }) => {
-    appendMainLog(
-      `[paste-verification] disabled for app="${key}" after ${limit} consecutive unverified pastes ` +
-      "(accessibility reads skipped for this app for the lifetime of this process)"
-    );
-  },
-});
-
 // "Is this our own app?" — one rule for both target checks, derived from
 // the app's name (./own-process, DM-16).
 const { isBadActivationTarget, shouldUsePasteTarget } = createOwnProcessRules({
@@ -4048,6 +4018,7 @@ function systemPasteAccelerator() {
  */
 function recordingStatusForPasteFailure(reason, pasteAccel = pasteLastAccelerator()) {
   const r = String(reason || "").toLowerCase();
+  if (r.endsWith("clipboard-changed")) return "Clipboard changed — paste cancelled";
   // The capability preflight refused to even try (./paste-capability):
   // the grant is missing, or it survived the re-signed install and no
   // longer works. Both are fixed by a specific sequence of clicks, and a
@@ -5550,7 +5521,7 @@ function keepTranscriptOnClipboardAfterFailure(lease, logCtx) {
 
 /**
  * The success half of the clipboard contract (./clipboard-lease
- * clipboardRestoreDecision): the paste chord is out, so after
+ * clipboardRestoreDecision): after confirmation and
  * CLIPBOARD_RESTORE_DELAY_MS the user's clipboard is put back — unless
  * somebody changed it in the meantime (their own ⌘C, a later paste of
  * ours), which is left alone. This is the Electron-clipboard path, where
@@ -5740,7 +5711,7 @@ async function runPasteLadder(text, target = emptyCapturedPasteTarget(), options
     traceStep(trace, "attachment_as_text", {});
     appendMainLog("[paste] the PDF needs the native helper; pasting the text");
   }
-  options = { ...options, attachment: "", verification: native.verification };
+  options = { ...options, attachment: "" };
   // The clipboard contract, in this order and in this one place (DM-02):
   // snapshot the user's clipboard, THEN put the transcript on it. Every
   // outcome below leaves the transcript there unless a verified paste
@@ -5788,9 +5759,8 @@ async function tryNativePaste(text, target, options, trace) {
     appName: effectiveTarget.appName || "",
   });
   // A file shows no text in the field: nothing to verify.
-  const verify = !options.attachment && pasteVerificationPolicy.shouldAttemptVerification(verificationKey);
-  const verification = { key: verificationKey, verify };
-  traceStep(trace, "paste_verification_policy", { ...pasteVerificationPolicy.stateFor(verificationKey), verify });
+  const verify = !options.attachment;
+  traceStep(trace, "paste_verification_policy", { key: verificationKey, verify });
   const request = nativePasteRequest({
     text,
     file: options.attachment || "",
@@ -5823,27 +5793,24 @@ async function tryNativePaste(text, target, options, trace) {
   };
   traceStep(trace, "method_result", detail);
   logPasteTrace("native_paste_result", detail);
-  if (verify && outcome.policyOutcome) pasteVerificationPolicy.recordOutcome(verificationKey, outcome.policyOutcome);
   if (outcome.kind === "success") {
     scheduleNativeClipboardRestore(outcome.changeCount, outcome.verified, "paste:clipboardRestore:native_paste");
     logPasteTrace("success", { method: "native_paste", reason: outcome.reason, verified: outcome.verified });
     traceEnd(trace, "success", { method: "native_paste", reason: outcome.reason, verified: outcome.verified });
     return {
       result: { ok: true, reason: outcome.reason, method: "native_paste", verified: outcome.verified, attachment: !!options.attachment },
-      verification,
     };
   }
-  if (outcome.kind === "lost") {
-    // ⌘V may be out: the transcript stays on the clipboard (the failure
-    // half of the contract) rather than risking a second paste.
-    appendMainLog(`[paste:clipboardKeep:native_paste] ${outcome.reason}; transcript left on the clipboard`);
+  if (outcome.kind === "lost" || outcome.kind === "blocked") {
+    // A lost reply or changed target must never trigger another chord.
+    appendMainLog(`[paste:native] stopped reason=${outcome.reason}`);
     void dictationHelper.request("clipboard-keep");
     logPasteTrace("failed", { reason: outcome.reason, method: "native_paste" });
     traceEnd(trace, "failed", { reason: outcome.reason, method: "native_paste" });
-    return { result: { ok: false, reason: outcome.reason, method: "native_paste", verified: false }, verification };
+    return { result: { ok: false, reason: outcome.reason, method: "native_paste", verified: false } };
   }
   traceStep(trace, "native_fallback", { reason: outcome.reason, reverted: !!outcome.reverted });
-  return { result: null, verification };
+  return { result: null };
 }
 
 /**
@@ -5869,6 +5836,14 @@ function scheduleNativeClipboardRestore(changeCount, verified, logCtx) {
 }
 
 async function pasteFromClipboard(text, target, options, trace, clipboardLease) {
+  function clipboardMatches() {
+    try { return clipboard.readText() === text; } catch { return false; }
+  }
+  function clipboardChanged() {
+    clipboardLease.release();
+    traceEnd(trace, "failed", { reason: "clipboard-changed" });
+    return { ok: false, verified: false, reason: "clipboard-changed", method: "clipboard" };
+  }
   // Every wall-clock bound this function spends comes from ONE table
   // (./paste-capability PASTE_BUDGET), so "how long can a paste take" has
   // a single answer, and a test can check that answer against the
@@ -6289,24 +6264,12 @@ async function pasteFromClipboard(text, target, options, trace, clipboardLease) 
     }
   } else {
     // macOS AppleScript 'key code 9'
-    //
-    // ONE decision, taken once for the whole ladder: does this paste
-    // carry the accessibility verification reads? The policy remembers
-    // per app; ./paste-script emits a script with no read in it at all
-    // when the answer is no (BUGS_AUDIT §6.6 / hotfix A3).
     const verificationKey = pasteVerificationKey({
       bundleId: effectiveTarget.bundleId || frontBefore.bundleId || "",
       appName: effectiveTarget.appName || frontBefore.name || "",
     });
-    // Asked once per paste: the native attempt that handed over already
-    // took this paste's turn of the policy's re-probe count.
-    const verifyPaste = options.verification && options.verification.key === verificationKey
-      ? options.verification.verify
-      : pasteVerificationPolicy.shouldAttemptVerification(verificationKey);
-    traceStep(trace, "paste_verification_policy", {
-      ...pasteVerificationPolicy.stateFor(verificationKey),
-      verify: verifyPaste,
-    });
+    const verifyPaste = true;
+    traceStep(trace, "paste_verification_policy", { key: verificationKey, verify: verifyPaste });
     // ⌘V is pressed on the key the current layout's ⌘ table calls V.
     // KeyLayout.swift is the one place that reads it; the AppleScript
     // fallback asks the helper for that answer instead of spelling a
@@ -6326,9 +6289,8 @@ async function pasteFromClipboard(text, target, options, trace, clipboardLease) 
       verify: verifyPaste,
     });
     for (let attempt = 0; attempt < pasteBudget.maxAttempts; attempt++) {
-    // Refresh clipboard just in case OS flushed it
-    try { clipboard.writeText(String(text)); } catch { }
     await sleep(pasteAttemptDelayMs(process.platform, attempt));
+    if (!clipboardMatches()) return clipboardChanged();
 
     logPasteTrace("direct_attempt", { attempt: attempt + 1, method: "robust_paste" });
     traceStep(trace, "method_begin", { method: "robust_paste", attempt: attempt + 1 });
@@ -6392,27 +6354,9 @@ async function pasteFromClipboard(text, target, options, trace, clipboardLease) 
       stderr: check.stderr,
     });
     const out = macOutcome.reason;
-    // Only a COMPLETED verification attempt teaches the policy anything.
-    // A paste that ran without the reads reports "unverified" too, and a
-    // paste cut short mid-read verified nothing it could report —
-    // feeding either back would switch the app off on evidence the
-    // policy manufactured itself.
-    if (verifyPaste) {
-      // Only "the reads returned nothing at all" (:unreadable) says this
-      // app cannot be verified. ":unverified" — reads landed, growth did
-      // not match — is inconclusive and must not switch anything off.
-      pasteVerificationPolicy.recordOutcome(
-        verificationKey,
-        check.ok && macOutcome.success
-          ? MAC_VERIFICATION_TO_POLICY_OUTCOME[macOutcome.verification] || PASTE_VERIFICATION_OUTCOME.ERROR
-          : PASTE_VERIFICATION_OUTCOME.ERROR,
-      );
-    }
     if (macOutcome.success) {
       logPasteTrace("success", { method: "robust_paste", attempt: attempt + 1, reason: out, verified: macOutcome.verified, sent: !!macOutcome.sent });
       traceEnd(trace, "success", { method: "robust_paste", attempt: attempt + 1, reason: out, verified: macOutcome.verified, sent: !!macOutcome.sent });
-      // The chord is out: the previous clipboard comes back unless it
-      // changed meanwhile (./clipboard-lease clipboardRestoreDecision).
       scheduleSmartClipboardRestore(clipboardLease, text, "paste:clipboardRestore:robust_paste", macOutcome.verified);
       return { ok: true, reason: out, method: "robust_paste", verified: macOutcome.verified };
     }
@@ -6467,6 +6411,7 @@ async function pasteFromClipboard(text, target, options, trace, clipboardLease) 
     appName: effectiveTarget.appName,
     pid,
   });
+  if (!clipboardMatches()) return clipboardChanged();
   const menuRes = await runCommand("osascript", ["-e", menuPasteScript], {
     timeoutMs: pasteBudget.tailFallbackTimeoutMs,
   });
@@ -6480,9 +6425,6 @@ async function pasteFromClipboard(text, target, options, trace, clipboardLease) 
     const out = String(menuRes.stdout || "").trim();
     const menuOutcome = evaluatePasteOutcome({ method: "menu-paste", ok: menuRes.ok, stdout: menuRes.stdout });
     if (menuOutcome.success) {
-      // This fallback script has no AX-verification suffix, so verified
-      // is false here; on macOS a sent paste restores all the same
-      // (./clipboard-lease clipboardRestoreDecision).
       scheduleSmartClipboardRestore(clipboardLease, text, "paste:clipboardRestore:menu", menuOutcome.verified);
       traceEnd(trace, "success", { method: "menu-paste", reason: out, verified: menuOutcome.verified });
       return { ok: true, reason: out, method: "menu-paste", verified: menuOutcome.verified };
@@ -6682,6 +6624,8 @@ function enqueuePostStopTask(options = {}) {
   // New work owns the capsule: the previous take's terminal status must
   // not hide it when its dwell ends.
   cancelTerminalStatusReset();
+  hasSessionTake = true;
+  lastTranscriptText = "";
   postStopQueue.push(task);
   pendingTranscriptionCount += 1;
   appendMainLog(`[post-stop-queue] enqueue pending=${pendingTranscriptionCount} rec=${task.recordingId} ${windowLogSummary(task.target)}`);
@@ -6710,7 +6654,7 @@ async function runPostStopQueue() {
           taskResult = await processPostStopTask(task);
         } catch (e) {
           appendMainLog(`[post-stop-queue] task-error rec=${task.recordingId} err="${compactLogText(e?.message || e)}"`);
-          await setRecordingStatus("Saved To App", RECORDING_STATUS_KIND.OK).catch(() => { });
+          await setRecordingStatus("Check recording", RECORDING_STATUS_KIND.WARN).catch(() => { });
           taskResult = { dwellMs: RECORDING_STATUS_TERMINAL_DWELL_MS };
         }
       } finally {
@@ -6773,6 +6717,7 @@ async function processPostStopTask(task) {
     traceEnd(trace, "skipped", { reason: "already-pasted" });
     return { dwellMs: 0 };
   }
+  lastTranscriptText = "";
   await setRecordingStatus("Transcribing", RECORDING_STATUS_KIND.TRANSCRIBING).catch((e) => {
     appendMainLog(`[post-stop] transcribing-status failed: ${compactLogText(e?.message || e)}`);
   });
@@ -6896,6 +6841,7 @@ async function processPostStopTask(task) {
     appendMainLog(
       `[paste-auto] ${windowLogSummary(effectiveTarget)} ok=${pasted.ok} method=${pasted.method || "unknown"} verified=${pasted.verified ? "1" : "0"} reason="${pasted.reason || ""}" len=${transcript.length} pdf=${pasted.attachment ? "1" : "0"}`
     );
+    const delivery = pasteDisposition(pasted, process.platform);
     if (pasted.ok) {
       // Mark this recordingId as pasted BEFORE returning so any
       // second-arrival task for the same id (defensive against races
@@ -6907,11 +6853,10 @@ async function processPostStopTask(task) {
       // paste-last and the double-paste guard cannot end up covering one
       // path and not another.
       _pastedRecordings.add(recordingKeyOfTask);
-      // Show success immediately once the paste actually happened.
-      await setRecordingStatus("Pasted", RECORDING_STATUS_KIND.OK);
+      await setRecordingStatus(delivery.text, delivery.kind);
     }
     let autoSendResult = null;
-    if (pasted.ok && task.autoSendEnter) {
+    if (delivery.allowSend && task.autoSendEnter) {
       // Settle before Enter, from the budget table with every other
       // wall-clock number the paste path spends. It was raised 220 -> 380
       // when the paste script stopped holding its own 160 ms delay after
@@ -6939,37 +6884,21 @@ async function processPostStopTask(task) {
     if (!pasted.ok && needsMacPastePermissionPrompt(pasted.reason)) {
       scheduleMacPastePermissionsPrompt(pasted.reason);
     }
-    if (pasted.ok && task.autoSendEnter) {
+    if (autoSendResult) {
       recordingStatusText = autoSendResult?.ok
         ? "Sent"
         : recordingStatusForAutoSendFailure(autoSendResult?.reason);
       recordingStatusKind = autoSendResult?.ok ? RECORDING_STATUS_KIND.OK : RECORDING_STATUS_KIND.FAIL;
     } else {
-      recordingStatusText = pasted.ok ? "Paste Sent" : recordingStatusForPasteFailure(pasted.reason);
-      // A failed paste always leaves the transcript on the clipboard, so
-      // it is a warning the user can act on, not an error.
-      recordingStatusKind = pasted.ok ? RECORDING_STATUS_KIND.OK : RECORDING_STATUS_KIND.WARN;
+      recordingStatusText = pasted.ok ? delivery.text : recordingStatusForPasteFailure(pasted.reason);
+      recordingStatusKind = delivery.kind;
     }
   } else {
     if (terminalWithoutPasteStatus) {
       recordingStatusText = terminalWithoutPasteStatus;
       recordingStatusKind = RECORDING_STATUS_KIND.OK;
     } else {
-      // BUGS_AUDIT §6.9: the deadline expired with no ready signal
-      // at all — previously this branch did nothing (no clipboard write,
-      // no last_transcript.json, no status naming a way out), so a slow
-      // recovery that finished moments later was invisible: the user's
-      // only feedback was "Saved To App" with nothing actually pasted or
-      // copied, and no way to tell that pressing the paste-last hotkey
-      // would help. Recover whatever text the renderer or disk already
-      // has through the same lookup the paste-last hotkey itself uses
-      // (getLatestTranscriptText), so a transcript that exists is never
-      // silently dropped just because this task gave up on it.
-      //
-      // bestKnownText is the stronger half of that recovery: the
-      // pre-upscale text this recording actually produced, which §6.8
-      // forbids PASTING but which is exactly what the user wants on the
-      // clipboard when the paste-ready version never arrived.
+      // A previous recording must never supply the missing text.
       traceStep(trace, "transcript_missing", {
         reason: "no-final-or-live-text-before-deadline",
         bestKnownLen: bestKnownText.length,
@@ -6991,48 +6920,13 @@ async function processPostStopTask(task) {
   };
 }
 
-/**
- * BUGS_AUDIT §6.9 recovery path: called only when processPostStopTask's
- * deadline expired without any ready signal — no finished record, no
- * ui-final transcript, nothing terminal to report.
- *
- * ``bestKnownText`` is what THIS recording produced but never declared
- * paste-ready: a ``final:false`` IPC provisional (the pre-upscale text).
- * §6.8 forbids pasting it — the renderer never said
- * it was final — but it is the most specific thing that exists for this
- * recording, so it is preferred over the general lookup below, which
- * can only offer whatever transcript happens to be newest (and on a
- * failed recording, that is a PREVIOUS recording's text from disk).
- *
- * Otherwise it reuses getLatestTranscriptText (the same lookup
- * pasteLatestTranscriptFromShortcut uses for the paste-last hotkey —
- * finishedText, then a ui-final transcript, then the in-memory/disk
- * fallback) so recovery here can never drift out of sync with what that
- * hotkey would find.
- *
- * If something is found: write it to the clipboard (getLatestTranscriptText
- * already persists it to last_transcript.json) and return a status that
- * names the paste-last accelerator, so the user has a concrete next
- * action instead of a dead-end "Saved To App".
- *
- * If nothing is found: there is nothing to recover — the recording
- * genuinely produced no text before the deadline — so the status says
- * that plainly instead of pointing at a hotkey that would also find
- * nothing.
- */
+// Only a provisional signal from this recording can recover a timeout.
 async function handlePostStopTranscriptTimeout(trace, bestKnownText = "") {
-  const best = pasteTranscriptText(bestKnownText);
-  const fromBestKnown = isPasteableTranscript(best);
-  const recovered = fromBestKnown ? best : await getLatestTranscriptText();
+  const recovered = pasteTranscriptText(bestKnownText);
   const pasteAccel = pasteLastAccelerator();
   if (isPasteableTranscript(recovered)) {
-    // getLatestTranscriptText already persists what it returns; the
-    // best-known path has to do it here so the paste-last hotkey (and
-    // the next launch) find the same text this status points at.
-    if (fromBestKnown) {
-      lastTranscriptText = recovered;
-      saveLastTranscriptToDisk(recovered);
-    }
+    lastTranscriptText = recovered;
+    saveLastTranscriptToDisk(recovered);
     // No paste happens here, so this write stands outside the clipboard
     // lease (the exception desktop/clipboard-lease.js names).
     let onClipboard = true;
@@ -7040,7 +6934,7 @@ async function handlePostStopTranscriptTimeout(trace, bestKnownText = "") {
     traceStep(trace, "transcript_recovered_after_timeout", {
       len: recovered.length,
       digest: textDigest(recovered),
-      source: fromBestKnown ? "best_known_text" : "latest_transcript_lookup",
+      source: "best_known_text",
       onClipboard,
     });
     if (!onClipboard) {
@@ -7069,7 +6963,10 @@ async function handlePostStopTranscriptTimeout(trace, bestKnownText = "") {
 }
 
 async function getLatestTranscriptText() {
+  // Renderer history and disk may still describe a previous recording.
+  if (hasSessionTake) return pendingTranscriptionCount ? "" : lastTranscriptText;
   const s = await queryRendererState();
+  if (hasSessionTake) return "";
   const finished = pasteTranscriptText(s?.finishedText || "");
   if (isPasteableTranscript(finished)) {
     lastTranscriptText = finished;
@@ -7141,11 +7038,12 @@ async function pasteLatestTranscriptFromShortcut() {
     appendMainLog(
       `[paste-last] ${windowLogSummary(shortcutPasteTarget)} ok=${pasted.ok} method=${pasted.method || "unknown"} verified=${pasted.verified ? "1" : "0"} reason="${pasted.reason || ""}" len=${text.length}`
     );
+    const delivery = pasteDisposition(pasted, process.platform);
     await setRecordingStatus(
       // The paste-last hotkey is what the user just pressed, so the advice
       // is the system chord, not the key that failed.
-      pasted.ok ? "Paste Sent" : recordingStatusForPasteFailure(pasted.reason, systemPasteAccelerator()),
-      pasted.ok ? RECORDING_STATUS_KIND.OK : RECORDING_STATUS_KIND.WARN,
+      pasted.ok ? delivery.text : recordingStatusForPasteFailure(pasted.reason, systemPasteAccelerator()),
+      delivery.kind,
     );
     if (!pasted.ok) {
       if (needsMacPastePermissionPrompt(pasted.reason)) {

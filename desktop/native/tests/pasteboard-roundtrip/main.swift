@@ -46,3 +46,18 @@ run("an empty clipboard comes back empty") {
   io.write(before)
   if !(board.pasteboardItems ?? []).isEmpty { fail("the transcript stayed") }
 }
+
+run("only the current write can be pasted, even if another copy looks identical") {
+  guard let count = io.writeText("current") else { fail("write failed") }
+  if !io.stillOwns(count, text: "current") { fail("lost current write") }
+  if io.stillOwns(count, text: "previous") { fail("accepted stale content") }
+  _ = io.writeText("current")
+  if io.stillOwns(count, text: "current") { fail("accepted another copy") }
+}
+
+run("verify the inserted words and selection, including UTF-16 offsets") {
+  let insertion = PasteExpectation(before: "ab!", text: "abc", selection: nil)
+  if !insertion.matches("abcab!") || insertion.matches("xyzab!") { fail("wrong insertion") }
+  let replacement = PasteExpectation(before: "🙂old", text: "new", selection: NSRange(location: 2, length: 3))
+  if !replacement.matches("🙂new") || replacement.matches("🙂old") { fail("wrong replacement") }
+}

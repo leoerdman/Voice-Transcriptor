@@ -165,11 +165,13 @@ test("a paste answer: sent is success, not posted hands over, no answer is lost"
   const ok = interpretNativePaste({ t: "paste", ok: true, sent: true, verification: "verified", changeCount: 9 });
   assert.equal(ok.kind, "success");
   assert.equal(ok.verified, true);
-  assert.equal(ok.policyOutcome, "verified");
   assert.equal(ok.changeCount, 9);
-  assert.equal(interpretNativePaste({ t: "paste", ok: true, sent: true, verification: "unreadable" }).policyOutcome, "unreadable");
-  assert.equal(interpretNativePaste({ t: "paste", ok: true, sent: true, verification: "unverified" }).policyOutcome, "inconclusive");
-  assert.equal(interpretNativePaste({ t: "paste", ok: true, sent: true, verification: "skipped" }).policyOutcome, null);
+  for (const verification of ["unreadable", "unverified", "skipped"]) {
+    assert.equal(interpretNativePaste({ t: "paste", ok: true, sent: true, verification }).verified, false);
+  }
+  for (const reason of ["clipboard-changed", "focus-changed", "modifiers-held"]) {
+    assert.equal(interpretNativePaste({ t: "paste", reason }).kind, "blocked");
+  }
   for (const reason of ["not-trusted", "front-mismatch", "clipboard-write-failed", "post-failed"]) {
     const out = interpretNativePaste({ t: "paste", ok: false, sent: false, reason, reverted: true });
     assert.equal(out.kind, "fallback");
@@ -351,6 +353,8 @@ test("PasteboardIO: a clipboard round trip on a private pasteboard gives back ev
   assert.deepEqual(run.stdout.trim().split("\n").map((line) => line.replace(/^ok /, "")), [
     "every item and every type comes back, not only the text",
     "an empty clipboard comes back empty",
+    "only the current write can be pasted, even if another copy looks identical",
+    "verify the inserted words and selection, including UTF-16 offsets",
   ]);
 });
 
