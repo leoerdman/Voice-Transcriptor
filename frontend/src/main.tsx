@@ -11,6 +11,7 @@ import {
   type CaptureLevel,
   createCaptureLevel,
   observeCaptureFrame,
+  possibleEnding,
   summarizeCaptureLevel,
 } from "./audio-levels";
 import { decideLiveTranscriptAdoption } from "./live-coverage";
@@ -11846,8 +11847,9 @@ function pushCapturedFrame(input: Float32Array, preRollMs = 0): void {
     );
     console.log(`[cue] ready ${playRecordingCue("ready")}`);
   }
+  const ending = possibleEnding(captureLevel, rms);
   const frameIsSpeech = observeCaptureFrame(captureLevel, rms, peak, frameMs);
-  voiceTimeline.push(frameMs, frameIsSpeech);
+  voiceTimeline.push(frameMs, frameIsSpeech, ending);
   stopTailFrameCheck?.();
   // Smooth RMS via EMA so the main-process silence detector sees the
   // energy trend over ~120 ms, not a single 2.67 ms micro-window

@@ -13,7 +13,9 @@
  * `DictationCapture::release_tail`), ported to the renderer's frames:
  *
  *  1. Keep at least `minMs` after the press.
- *  2. If speech does not run up to that point, stop there.
+ *  2. If speech does not run up to that point, also check for a
+ *     softer, fragmented syllable just before the press. Only this
+ *     independent evidence can enable the lower threshold after the cue.
  *  3. Otherwise the speech must carry on past the stop tone — the tone
  *     plays through the speakers and a microphone can hear it, so what
  *     runs into the tone's window is not taken for speech. It must be
@@ -38,6 +40,8 @@
  *
  * Pure: no DOM, no timers. Unit-tested in tests/stop-tail.test.ts.
  */
+
+import { FLOOR_RECOVERY_WINDOW_MS } from "./audio-levels";
 
 export interface StopTailConfig {
   /** Audio always kept after the press. */
@@ -73,6 +77,7 @@ interface VoiceFrame {
   startMs: number;
   endMs: number;
   speech: boolean;
+  audible: boolean;
 }
 
 /**
@@ -92,15 +97,32 @@ export class VoiceTimeline {
   }
 
   /** Append one delivered frame and its speech verdict. */
-  push(durationMs: number, speech: boolean): void {
+  push(durationMs: number, speech: boolean, ending = false): void {
     if (!Number.isFinite(durationMs) || durationMs <= 0) return;
     const startMs = this.heard;
     this.heard += durationMs;
-    this.frames.push({ startMs, endMs: this.heard, speech });
+    this.frames.push({ startMs, endMs: this.heard, speech, audible: speech || ending });
     const keepFrom = this.heard - this.historyMs;
     let drop = 0;
     while (drop < this.frames.length && this.frames[drop].endMs <= keepFrom) drop += 1;
     if (drop) this.frames.splice(0, drop);
+  }
+
+  /** Integrate scattered voiced frames, excluding the cue by clipping
+   * both edges. Require at least 40 ms spread beyond a single key click. */
+  hasSyllable(from: number, to: number): boolean {
+    let first = Infinity;
+    let voiced = 0;
+    for (const frame of this.frames) {
+      if (frame.startMs >= to) break;
+      if (!frame.audible || frame.endMs <= from) continue;
+      const start = Math.max(frame.startMs, from);
+      const end = Math.min(frame.endMs, to);
+      first = Math.min(first, start);
+      voiced += end - start;
+      if (voiced >= 40 && end - first > 40) return true;
+    }
+    return false;
   }
 
   /**
@@ -135,11 +157,11 @@ export class VoiceTimeline {
    * Where the first `quietEndMs` of quiet in a row at or after `fromMs`
    * ends, or null when the audio heard so far has none.
    */
-  quietEnd(fromMs: number, config: StopTailConfig): number | null {
+  quietEnd(fromMs: number, config: StopTailConfig, includeSoft = false): number | null {
     let quiet = 0;
     for (const frame of this.frames) {
       if (frame.endMs <= fromMs) continue;
-      if (frame.speech) {
+      if (includeSoft ? frame.audible : frame.speech) {
         quiet = 0;
         continue;
       }
@@ -168,7 +190,9 @@ export function decideStopTail(
   if (heard < base) return { kind: "waiting", boundMs: config.minMs, growing: false };
   const capped = heard >= cap;
   const settle = (reason: StopTailReason): StopTailState => ({ kind: "through", tailMs: config.minMs, reason });
-  if (!timeline.talkingUntil(base, Number.NEGATIVE_INFINITY, config)) return settle("quiet-at-min");
+  // During cold startup even room noise can exceed the unseeded floor.
+  const recent = stopAtMs >= FLOOR_RECOVERY_WINDOW_MS && timeline.hasSyllable(stopAtMs - config.quietEndMs, stopAtMs);
+  if (!recent && !timeline.talkingUntil(base, Number.NEGATIVE_INFINITY, config)) return settle("quiet-at-min");
   // What runs into the base tail's end may be the tone; speech must carry
   // on once it is over.
   const afterTone = toneMs > 0 ? stopAtMs + toneMs + config.toneMarginMs : Number.NEGATIVE_INFINITY;
@@ -181,8 +205,11 @@ export function decideStopTail(
   if (heard < decision) {
     return capped ? settle("speech-not-sustained") : { kind: "waiting", boundMs: config.maxMs, growing: true };
   }
-  if (!timeline.talkingUntil(decision, afterTone, config)) return settle("speech-not-sustained");
-  const end = timeline.quietEnd(decision, config);
+  const continued = recent && timeline.hasSyllable(Math.max(stopAtMs, afterTone), decision);
+  if (!continued && !timeline.talkingUntil(decision, afterTone, config)) {
+    return { kind: "through", tailMs: decision - stopAtMs, reason: "speech-not-sustained" };
+  }
+  const end = timeline.quietEnd(decision, config, continued);
   if (end !== null) {
     const tailMs = Math.min(config.maxMs, Math.max(config.minMs, end - stopAtMs));
     return { kind: "through", tailMs, reason: "quiet-after-speech" };

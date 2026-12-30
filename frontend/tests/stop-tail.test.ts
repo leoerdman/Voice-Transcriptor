@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { createCaptureLevel, observeCaptureFrame } from "../src/audio-levels";
+import { createCaptureLevel, observeCaptureFrame, possibleEnding } from "../src/audio-levels";
 import { recordingCueLengthMs } from "../src/recording-cues";
 import { StopTailWait, VoiceTimeline, decideStopTail, type StopTailConfig } from "../src/stop-tail";
 
@@ -51,10 +51,10 @@ describe("decideStopTail", () => {
     // see speech carry on after it...
     expect(decideStopTail(timeline, STOP, TONE_MS, CONFIG)).toMatchObject({ kind: "waiting", growing: true });
     take(tone, STOP + 300, timeline);
-    // ...and there is none: the tail stays at the minimum.
+    // ...and there is none: report the actual observation window.
     expect(decideStopTail(timeline, STOP, TONE_MS, CONFIG)).toEqual({
       kind: "through",
-      tailMs: 120,
+      tailMs: 300,
       reason: "speech-not-sustained",
     });
   });
@@ -69,6 +69,23 @@ describe("decideStopTail", () => {
       kind: "through",
       tailMs: 350 + 160,
       reason: "quiet-after-speech",
+    });
+  });
+
+  it("protects soft syllables separated by the stop cue without changing the silence gate", () => {
+    const level = createCaptureLevel();
+    const timeline = new VoiceTimeline();
+    for (let at = 0; at < STOP + 600; at += 10) {
+      const t = at - STOP;
+      const soft = (t >= -150 && t < 0 || t >= 160 && t < 380) && t % 30 === 0;
+      const rms = soft ? 0.012 : 0.005;
+      const hint = possibleEnding(level, rms);
+      timeline.push(10, observeCaptureFrame(level, rms, rms * 2, 10), hint);
+      if (t === 110) expect(decideStopTail(timeline, STOP, TONE_MS, CONFIG).kind).toBe("waiting");
+    }
+    expect(level.speechFrames).toBe(0);
+    expect(decideStopTail(timeline, STOP, TONE_MS, CONFIG)).toEqual({
+      kind: "through", tailMs: 530, reason: "quiet-after-speech",
     });
   });
 
@@ -208,11 +225,10 @@ describe("the last word on a Bluetooth headset (2026-11-22 20:00:19, take 030022
   // 150 ms pause, then the last word from +50 ms to +300 ms.
   const lastWord = (at: number): boolean => at < STOP - 100 || (at >= STOP + 50 && at < STOP + 300);
 
-  it("was cut at the delivered position: 70 ms of the word is not a speech run", () => {
+  it("bridges a pause even when the headset latency is unknown", () => {
     const timeline = take(lastWord, STOP + 120);
     const wait = new StopTailWait(timeline, STOP, 0, TONE_MS, 0, CONFIG);
-    // The capture froze 120 ms past the delivered position, inside the word.
-    expect(wait.poll(0)).toEqual({ tailMs: 120, latencyMs: 0, reason: "quiet-at-min" });
+    expect(wait.poll(0)).toBeNull();
   });
 
   it("is kept whole once the press is placed by the headset's latency", () => {
@@ -222,6 +238,7 @@ describe("the last word on a Bluetooth headset (2026-11-22 20:00:19, take 030022
     // Not decided at the old point: the press's audio has not arrived.
     expect(wait.poll(0)).toBeNull();
     take(lastWord, STOP + latency + 120, timeline);
+    take(lastWord, STOP + latency + 300, timeline);
     const outcome = wait.poll(0);
     expect(outcome).not.toBeNull();
     // Audio kept past the delivered position covers the whole word.
@@ -240,7 +257,7 @@ describe("a cold take's stop on a quiet room (2026-11-22 19:10:59)", () => {
     5.4, 6.1, 5.9, 5.6, 5.4, 5.5, 5.1, 5.5, 5.6, 6.7, 6.1, 4.5,
   ];
 
-  it("ends at the minimum tail: the thumps are not sustained speech", () => {
+  it("ends at the cue check: the thumps are not sustained speech", () => {
     const level = createCaptureLevel();
     const timeline = new VoiceTimeline();
     for (const m of RMS_MILLI) timeline.push(20, observeCaptureFrame(level, m / 1000, (m / 1000) * 3, 20));
@@ -248,7 +265,8 @@ describe("a cold take's stop on a quiet room (2026-11-22 19:10:59)", () => {
     expect(state.kind).toBe("through");
     if (state.kind === "through") {
       expect(state.reason).not.toBe("capped");
-      expect(state.tailMs).toBe(CONFIG.minMs);
+      expect(state.reason).toBe("speech-not-sustained");
+      expect(state.tailMs).toBe(300);
     }
   });
 });

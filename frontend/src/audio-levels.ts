@@ -87,7 +87,7 @@ const FLOOR_MIN_RMS = DEAD_PEAK_FLOOR;
  * without a pause, so the minimum of a stretch of speech is still the
  * room it is spoken in, and a held word does not lift the floor.
  */
-const FLOOR_RECOVERY_WINDOW_MS = 500;
+export const FLOOR_RECOVERY_WINDOW_MS = 500;
 const FLOOR_RECOVERY_TAU_MS = 100;
 /** Frame length assumed when the caller does not say (one worklet batch). */
 const DEFAULT_FRAME_MS = 10.7;
@@ -146,6 +146,12 @@ export function createCaptureLevel(): CaptureLevel {
 /** RMS a frame must reach, given the floor measured so far. */
 function speechRmsThreshold(level: CaptureLevel): number {
   return Math.max(level.floorRms, FLOOR_MIN_RMS) * SPEECH_OVER_FLOOR_RATIO;
+}
+
+/** A weaker (+6 dB) hint for the stop tail only. A single frame never
+ * establishes speech and this must not affect the session silence gate. */
+export function possibleEnding(level: CaptureLevel, rms: number): boolean {
+  return level.floorSeeded && rms >= 2 * Math.max(level.floorRms, FLOOR_MIN_RMS);
 }
 
 /**
