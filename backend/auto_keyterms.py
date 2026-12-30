@@ -75,6 +75,7 @@ import logging
 import re
 import threading
 import time
+import weakref
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -298,7 +299,7 @@ def _is_stop(token: str) -> bool:
     return low in _STOP_WORDS or low.replace("’", "'") in _STOP_WORDS
 
 
-@dataclass
+@dataclass(slots=True, weakref_slot=True)
 class _UnigramStats:
     occurrences: int = 0
     capital_mid: int = 0
@@ -316,7 +317,7 @@ class _UnigramStats:
         self.surfaces.update(other.surfaces)
 
 
-@dataclass
+@dataclass(slots=True)
 class _PhraseStats:
     capitalised: int = 0
     lower: int = 0
@@ -658,6 +659,12 @@ class AutoKeytermStore:
         self._snapshot = AutoKeytermSnapshot(
             terms=tuple(rank_terms((), max_terms=self._max_terms, builtin=self._builtin_terms))
         )
+        # Completed document statistics are read-only. Reuse identical evidence
+        # for a word seen once per transcript, including its spelling and context.
+        # Weak values let the last eviction release both evidence and lookup key.
+        self._singletons: weakref.WeakValueDictionary[tuple, _UnigramStats] = (
+            weakref.WeakValueDictionary()
+        )
         self._doc_cache: dict[str, tuple[tuple, Optional[DocumentStats]]] = {}
         self._compute_lock = threading.Lock()
         self._loop: Optional[asyncio.AbstractEventLoop] = None
@@ -735,6 +742,17 @@ class AutoKeytermStore:
 
     # ----- Computing --------------------------------------------------
 
+    def _document_stats(self, text: str) -> DocumentStats:
+        doc = extract_document_stats(text)
+        for key, uni in doc.unigrams.items():
+            if uni.occurrences == 1:
+                signature = (
+                    next(iter(uni.surfaces)), uni.capital_mid, uni.lower,
+                    uni.code_shaped, uni.latin_in_cyrillic,
+                )
+                doc.unigrams[key] = self._singletons.setdefault(signature, uni)
+        return doc
+
     def recompute(self) -> AutoKeytermSnapshot:
         """Rebuild the ranking from the archive. Blocking: run it in a
         worker thread. Only transcripts new or changed since the last
@@ -756,7 +774,7 @@ class AutoKeytermStore:
                     except Exception as e:  # one unreadable file must not stop the rest
                         logger.debug("auto-keyterms: skipped a transcript (%s)", type(e).__name__)
                         continue
-                    stats = None if text is None else extract_document_stats(text)
+                    stats = None if text is None else self._document_stats(text)
                     read += 1
                 live[entry.key] = (entry.identity, stats)
                 if stats is not None:

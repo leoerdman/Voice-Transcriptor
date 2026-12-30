@@ -299,6 +299,22 @@ class StoreTests(unittest.TestCase):
         store.recompute()
         self.assertEqual(self.corpus.reads, ["r3"])
 
+    def test_shared_word_evidence_respects_context_and_expires_with_corpus(self):
+        for key, text in (("a", NAMED), ("b", NAMED), ("c", "Deepgram works")):
+            self.corpus.put(key, text, 1.0)
+        store = self._store()
+        first = store.recompute()
+
+        def word(key):
+            return store._doc_cache[key][1].unigrams["deepgram"]
+
+        self.assertIs(word("a"), word("b"))
+        self.assertIsNot(word("a"), word("c"))
+        self.assertEqual(store.recompute().terms, first.terms)
+        self.corpus.files.clear()
+        store.recompute()
+        self.assertEqual(len(store._singletons), 0)
+
     def test_only_the_newest_transcripts_count(self):
         for i in range(3):
             self.corpus.put(f"old{i}", NAMED, float(i))
