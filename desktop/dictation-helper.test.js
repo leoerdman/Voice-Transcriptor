@@ -48,6 +48,7 @@ function world({ platform = "darwin", exists = true } = {}) {
   const timers = [];
   const logs = [];
   const events = [];
+  const receipts = [];
   const helper = createDictationHelper({
     spawn: () => { const c = fakeChild(); children.push(c); return c; },
     helperPath: () => "/bundle/runtime/bin/dictation-helper",
@@ -55,13 +56,14 @@ function world({ platform = "darwin", exists = true } = {}) {
     platform,
     log: (l) => logs.push(l),
     onEvent: (e) => events.push(e),
+    onPasteRead: (e) => receipts.push(e),
     setTimer: (fn, ms) => { const t = { fn, ms, cleared: false }; timers.push(t); return t; },
     clearTimer: (t) => { if (t) t.cleared = true; },
   });
   const fire = (ms) => {
     for (const t of timers.filter((x) => !x.cleared && x.ms === ms)) { t.cleared = true; t.fn(); }
   };
-  return { helper, children, timers, logs, events, fire };
+  return { helper, children, timers, logs, events, receipts, fire };
 }
 
 test("not macOS, or no binary: never started, every request is 'no helper'", async () => {
@@ -141,13 +143,13 @@ test("a fresh helper that never says ready is killed (and then restarted)", () =
   assert.equal(w.children[0].killed, "SIGKILL");
 });
 
-test("the paste request waits for the keys only for the paste-last hotkey's plan", () => {
+test("paste-last gets the full key-release budget and ordinary pastes tolerate brief modifiers", () => {
   const plain = nativePasteRequest({ text: "hi", pid: 12, verify: true });
   assert.deepEqual(plain.fields, {
-    text: "hi", pid: 12, verify: true, releaseDeadlineMs: 0,
+    text: "hi", pid: 12, verify: true, releaseDeadlineMs: NATIVE_PASTE.incidentalModifierMs,
     pollMs: NATIVE_PASTE.pollMs, settleMs: NATIVE_PASTE.settleMs, gapMs: NATIVE_PASTE.gapMs,
   });
-  assert.equal(plain.timeoutMs, NATIVE_PASTE.answerSlackMs);
+  assert.equal(plain.timeoutMs, NATIVE_PASTE.incidentalModifierMs + NATIVE_PASTE.answerSlackMs);
   const held = nativePasteRequest({ text: "hi", modifierPlan: { needed: true, canPoll: true, deadlineMs: 500 } });
   assert.equal(held.fields.releaseDeadlineMs, 500);
   assert.equal(held.timeoutMs, 500 + NATIVE_PASTE.answerSlackMs);
@@ -156,7 +158,11 @@ test("the paste request waits for the keys only for the paste-last hotkey's plan
   assert.equal(nativePasteRequest({ text: "hi", file: "/rec/take.screens/take.pdf" }).fields.file, "/rec/take.screens/take.pdf");
   assert.equal("file" in plain.fields, false);
   assert.equal("file" in nativePasteRequest({ text: "hi", file: "" }).fields, false);
-  // Hex's timings: 15 ms between the four events, 100 ms settle.
+  const local = nativePasteRequest({ text: "hi", bundleId: "com.anthropic.claudefordesktop", manual: true });
+  assert.equal(local.fields.keyboardOnly, true);
+  assert.equal(local.fields.gapMs, 3);
+  assert.equal(plain.fields.keyboardOnly, undefined);
+  assert.equal(nativePasteRequest({ text: "hi", bundleId: "com.microsoft.rdc.macos" }).fields.gapMs, 15);
   assert.equal(NATIVE_PASTE.gapMs, 15);
   assert.equal(NATIVE_PASTE.settleMs, 100);
 });
@@ -358,6 +364,10 @@ test("PasteboardIO: a clipboard round trip on a private pasteboard gives back ev
     "a transiently missing accessibility field is not a confirmed focus change",
     "only a subsequent clipboard write waits for the remainder of the chord",
     "Electron paste uses plain command V and never retries an ambiguous press",
+    "another process reads the offer without a self-generated receipt",
+    "an unread offer survives as text but cannot overwrite a newer copy",
+    "file promises are not requested when preserving ordinary text",
+    "identify packaged Electron apps with renamed frameworks",
   ]);
 });
 
@@ -370,4 +380,13 @@ test("a lost permissions reply preserves the last native paste grant", () => {
   w.helper.notePermissions({ t: "permissions", accessibility: false, postEvents: false });
   assert.deepEqual(w.helper.permissions(), { accessibility: false, postEvents: false });
   w.helper.stop();
+});
+
+test("clipboard reads are diagnostic only and never disclose transcript text", () => {
+  const w = world();
+  w.helper.start();
+  const receipt = { request: 7, changeCount: 15, readMs: 5, reason: "dispatch", result: "read" };
+  w.children[0].say({ ...receipt, t: "paste-read", text: "private" });
+  assert.deepEqual(w.receipts, [receipt]);
+  assert.deepEqual(w.events, []);
 });

@@ -37,6 +37,7 @@ const LOST = "lost";
  * @param {(p: string) => boolean} deps.exists
  * @param {string} deps.platform
  * @param {(line: string) => void} [deps.log]
+ * @param {(event: object) => void} [deps.onPasteRead]   asynchronous pasteboard receipts
  * @param {(event: object) => void} [deps.onEvent]   id-less lines
  * @param {(ready: object) => void} [deps.onReady]
  * @param {(info: object) => void} [deps.onExit]     an unexpected exit
@@ -80,6 +81,13 @@ function createDictationHelper(deps) {
       if (readyTimer) { clearTimer(readyTimer); readyTimer = null; }
       log(`[dictation-helper] ready pid=${msg.pid} accessibility=${msg.accessibility ? 1 : 0} postEvents=${msg.postEvents ? 1 : 0}`);
       if (deps.onReady) deps.onReady(msg);
+      return;
+    }
+    if (msg.t === "paste-read") {
+      // A clipboard manager can read too. Never resolve a paste with a
+      // read notification, even when the receipt beats the AX answer.
+      const { request, changeCount, result, reason, readMs } = msg;
+      deps.onPasteRead?.({ request, changeCount, result, reason, readMs });
       return;
     }
     if (Number.isInteger(msg.id) && pending.has(msg.id)) {
@@ -226,11 +234,12 @@ function createDictationHelper(deps) {
 
 // ── The native paste, as the shell asks for it and reads its answer ────
 //
-// Timings are Hex's (src/keyboard.rs, src/paste.rs): 15 ms between the
-// four events of ⌘V, then 100 ms for the target to take the pasteboard
-// before anything else touches it.
+// Hex pacing: a short local key gap and a longer one for forwarded
+// events. The settle window only delays a subsequent clipboard write.
 const NATIVE_PASTE = Object.freeze({
   gapMs: 15,
+  localGapMs: 3,
+  incidentalModifierMs: 120,
   settleMs: 100,
   pollMs: 10,
   /** On top of the modifier deadline: settle, the AX reads, the pipe. */
@@ -240,11 +249,15 @@ const NATIVE_PASTE = Object.freeze({
 /**
  * The `paste` request for one transcript. `modifierPlan` is
  * paste-capability's planModifierRelease: only the paste-last hotkey, which
- * fires with its chord still held, waits for the keys to come up.
+ * fires with its chord still held, uses the full modifier deadline.
  */
-function nativePasteRequest({ text, pid = 0, verify = false, modifierPlan = null, file = "" } = {}) {
+function nativePasteRequest({ text, pid = 0, verify = false, modifierPlan = null, file = "", manual = false, bundleId = "" } = {}) {
   const waitForRelease = !!(modifierPlan && modifierPlan.needed && modifierPlan.canPoll);
-  const releaseDeadlineMs = waitForRelease ? Math.max(0, Number(modifierPlan.deadlineMs) || 0) : 0;
+  const releaseDeadlineMs = waitForRelease
+    ? Math.max(0, Number(modifierPlan.deadlineMs) || 0)
+    : NATIVE_PASTE.incidentalModifierMs;
+  // Keep the conservative pace for unknown apps and remote sessions.
+  const local = /^(com[.]anthropic[.](claudefordesktop|aibo[.]macos)|com[.]openai[.]codex|com[.]google[.]antigravity)$/i.test(bundleId);
   // A file (screen mode's PDF) is pasted the way Finder's Copy puts one.
   const attachment = String(file || "");
   return {
@@ -255,7 +268,8 @@ function nativePasteRequest({ text, pid = 0, verify = false, modifierPlan = null
       releaseDeadlineMs,
       pollMs: NATIVE_PASTE.pollMs,
       settleMs: NATIVE_PASTE.settleMs,
-      gapMs: NATIVE_PASTE.gapMs,
+      gapMs: local ? NATIVE_PASTE.localGapMs : NATIVE_PASTE.gapMs,
+      ...(manual ? { keyboardOnly: true } : {}),
       ...(attachment ? { file: attachment } : {}),
     },
     timeoutMs: releaseDeadlineMs + NATIVE_PASTE.answerSlackMs,

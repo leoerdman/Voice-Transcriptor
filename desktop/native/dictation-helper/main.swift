@@ -27,6 +27,7 @@
 //                                                    (the recording's start)
 //           {"cmd":"paste","id":n,"text":"..","pid":n,"verify":bool,
 //            "releaseDeadlineMs":n,"pollMs":n,"settleMs":n,"gapMs":n,
+//            "keyboardOnly":bool,                 explicit paste-last
 //            "file":"/abs/path"}                     optional: paste this file
 //                                                    (Finder's Copy form) instead
 //                                                    of the text; never verified
@@ -50,6 +51,7 @@
 //            "key":{"code":n,"layout":".."},                 the key pressed as ⌘V (KeyLayout.swift)
 //            "verification":"verified|unverified|unreadable|skipped","ms":{..}}
 //           {"t":"clipboard-restore","id":n,"result":"restored|user-changed|superseded|nothing"}
+//           {"t":"paste-read","request":n,"changeCount":n,"result":"read|kept|replaced|write-failed","reason":"..","readMs":n}
 //           {"t":"clipboard-keep","id":n}
 //           {"t":"hotkeys","id":n,"active":b,"secureInput":b,"reason":".."}
 //           {"t":"input-latency","id":n,"devices":[{"name":"..","transport":"built-in|bluetooth|usb|virtual|aggregate|other",
@@ -86,6 +88,17 @@ let activity = ProcessInfo.processInfo.beginActivity(
 // Touched only from the command queue, one request at a time.
 var ledger = ClipboardLedger()
 var pasteGate = PasteSettleGate()
+// All mutations run on commandQueue. An old timer cannot release a
+// later provider, and no snapshot reads our own outstanding promise.
+var pendingOffer: (offer: PasteOffer, count: Int, id: Int)?
+
+func finishPendingOffer(_ reason: String) {
+  guard let pending = pendingOffer else { return }
+  pendingOffer = nil
+  let result = systemPasteboard.finishOffer(pending.offer, count: pending.count)
+  emit(["t": "paste-read", "request": pending.id, "changeCount": pending.count,
+        "result": result, "reason": reason, "readMs": pending.offer.readMs ?? -1])
+}
 
 func elapsedMs(_ since: UInt64) -> Int {
   Int(((DispatchTime.now().uptimeNanoseconds - since) + 500_000) / 1_000_000)
@@ -145,16 +158,45 @@ func handlePaste(_ obj: [String: Any], id: Int) {
   }
 
   step = DispatchTime.now().uptimeNanoseconds
-  let source = ledger.beginWrite(currentCount: systemPasteboard.changeCount, capture: systemPasteboard.snapshot)
+  guard let pid = front?.pid else { return finish("focus-changed") }
+  let electron = file == nil && isElectronTarget(pid)
+  finishPendingOffer("next-paste")
+  let initialCount = systemPasteboard.changeCount
+  let source = ledger.beginWrite(currentCount: initialCount, capture: systemPasteboard.snapshot)
   answer["source"] = source.rawValue
   ms["snapshot"] = elapsedMs(step)
   step = DispatchTime.now().uptimeNanoseconds
   let write: Int?
-  if let file = file { write = systemPasteboard.writeFile(file) } else { write = systemPasteboard.writeText(text) }
+  guard systemPasteboard.changeCount == initialCount else {
+    ledger.keep()
+    return finish("clipboard-changed")
+  }
+  // Explicit paste-last bypasses both menu dispatch and lazy delivery.
+  let keyboardOnly = obj["keyboardOnly"] as? Bool ?? false
+  let offer = electron && !keyboardOnly && PasteOffer.canServe ? PasteOffer(text) : nil
+  if let file = file { write = systemPasteboard.writeFile(file) }
+  else { write = systemPasteboard.writeText(text, offer: offer, replacing: initialCount) }
   guard let written = write else {
     ledger.keep()
-    return finish("clipboard-write-failed")
+    return finish(systemPasteboard.changeCount == initialCount ? "clipboard-write-failed" : "clipboard-changed")
   }
+  if let offer = offer {
+    pendingOffer = (offer, written, id)
+  }
+  defer {
+    // Give a posted action two full seconds after dispatch. Blocked
+    // attempts need ordinary clipboard data immediately for recovery.
+    if pendingOffer?.id == id {
+      if answer["sent"] as? Bool == true {
+        commandQueue.asyncAfter(deadline: .now() + 2) {
+          if pendingOffer?.id == id { finishPendingOffer("deadline") }
+        }
+      } else {
+        finishPendingOffer("blocked")
+      }
+    }
+  }
+  let checkText = file == nil && offer == nil ? text : nil
   ledger.didWrite(count: written)
   answer["changeCount"] = written
   ms["write"] = elapsedMs(step)
@@ -169,12 +211,10 @@ func handlePaste(_ obj: [String: Any], id: Int) {
   guard mods.cleared else { return finish("modifiers-held") }
 
   step = DispatchTime.now().uptimeNanoseconds
-  guard let pid = front?.pid else { return finish("focus-changed") }
-  let electron = file == nil && isElectronTarget(pid)
   if electron {
     answer["webAX"] = requestWebAccessibility(pid).rawValue
   }
-  let menu = electron ? electronPasteCommand(pid) : nil
+  let menu = electron && !keyboardOnly ? electronPasteCommand(pid) : nil
   answer["electron"] = electron
   answer["menuAvailable"] = menu != nil
   let field = focusedField(pid: pid)
@@ -189,14 +229,15 @@ func handlePaste(_ obj: [String: Any], id: Int) {
   guard focus != .changed, FrontApp.current()?.pid == pid else {
     return finish("focus-changed")
   }
-  guard systemPasteboard.stillOwns(written, text: file == nil ? text : nil) else {
+  guard systemPasteboard.stillOwns(written, text: checkText) else {
     return finish("clipboard-changed")
   }
+  answer["readBeforeDispatch"] = offer?.readMs != nil
   let dispatched = dispatchPaste(menu: menu.map { item in
     { AXUIElementPerformAction(item, kAXPressAction as CFString) }
   }) {
     guard FrontApp.current()?.pid == pid,
-          systemPasteboard.stillOwns(written, text: file == nil ? text : nil) else { return false }
+          systemPasteboard.stillOwns(written, text: checkText) else { return false }
     return postCommandV(vKey: pasteKey.code, gapMs: max(0, intField(obj, "gapMs", 15)))
   }
   answer["route"] = dispatched.route
@@ -220,6 +261,10 @@ func handlePaste(_ obj: [String: Any], id: Int) {
   } else {
     answer["verification"] = "unreadable"
   }
+  if let offer = offer {
+    answer["readMs"] = offer.readMs ?? -1
+    if offer.readMs != nil { finishPendingOffer("dispatch") }
+  }
   answer["ok"] = true
   finish("sent")
 }
@@ -241,6 +286,8 @@ func handle(_ obj: [String: Any], cmd: String) {
     emit(["t": "paste-key", "id": id, "code": Int(key.code), "layout": key.layout])
   case "clipboard-prepare":
     let started = DispatchTime.now().uptimeNanoseconds
+    pasteGate.wait()
+    finishPendingOffer("next-recording")
     let snapshot = systemPasteboard.snapshot()
     ledger.prepare(snapshot)
     if let front = FrontApp.current(), isElectronTarget(front.pid) {
@@ -299,7 +346,7 @@ Thread.detachNewThread {
     }
     commandQueue.async { handle(obj, cmd: cmd) }
   }
-  commandQueue.sync {}
+  commandQueue.sync { finishPendingOffer("shutdown") }
   outputQueue.sync {}
   exit(0)
 }

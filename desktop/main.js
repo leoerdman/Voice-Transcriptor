@@ -2687,6 +2687,7 @@ const dictationHelper = createDictationHelper({
   platform: process.platform,
   log: (line) => appendMainLog(line),
   onEvent: (event) => hotkeyRouter.onHelperEvent(event),
+  onPasteRead: (event) => logPasteTrace("clipboard_read", event),
   onReady: () => hotkeyRouter.onHelperReady(),
   onExit: () => hotkeyRouter.onHelperExit(),
 });
@@ -5764,6 +5765,8 @@ async function tryNativePaste(text, target, options, trace) {
   const request = nativePasteRequest({
     text,
     file: options.attachment || "",
+    bundleId: effectiveTarget.bundleId,
+    manual: options.trigger === "hotkey",
     // The helper refuses to post unless this app is in front; when it is
     // not (focus moved, activation needed), the ladder activates it.
     pid: Number(effectiveTarget.pid) || 0,
@@ -5794,6 +5797,9 @@ async function tryNativePaste(text, target, options, trace) {
     webAX: answer?.webAX ?? null,
     menuAvailable: answer?.menuAvailable ?? null,
     menuStatus: answer?.menuStatus ?? null,
+    changeCount: answer?.changeCount ?? null,
+    readBeforeDispatch: answer?.readBeforeDispatch ?? null,
+    readMs: answer?.readMs ?? null,
     frontPid: Number(answer?.front?.pid) || 0,
     frontBundleId: String(answer?.front?.bundleId || ""),
   };

@@ -11,6 +11,13 @@ func fail(_ message: String) -> Never {
   exit(1)
 }
 
+if CommandLine.arguments.count == 3 && CommandLine.arguments[1] == "--read-private" {
+  let name = CommandLine.arguments[2]
+  guard name.hasPrefix("transcriptor-test-") else { fail("not a private board") }
+  let source = NSPasteboard(name: NSPasteboard.Name(name))
+  exit(source.string(forType: .string) == "Привет 🙂" ? 0 : 1)
+}
+
 let board = NSPasteboard(name: NSPasteboard.Name("transcriptor-test-\(getpid())"))
 defer { board.releaseGlobally() }
 let io = PasteboardIO(board: board)
@@ -97,4 +104,62 @@ run("Electron paste uses plain command V and never retries an ambiguous press") 
   if !refused.sent || keys != 1 { fail("did not fall back on refusal") }
   let missing = dispatchPaste(menu: nil, keyboard: keyboard)
   if !missing.sent || keys != 2 { fail("missing menu did not use keyboard") }
+}
+
+run("another process reads the offer without a self-generated receipt") {
+  let offer = PasteOffer("Привет 🙂")
+  guard let count = io.writeText(offer.text, offer: offer),
+        io.stillOwns(count, text: nil), offer.readMs == nil else { fail("premature read") }
+  let reader = Process()
+  reader.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
+  reader.arguments = ["--read-private", board.name.rawValue]
+  do { try reader.run() } catch { fail("reader failed to start") }
+  let deadline = Date().addingTimeInterval(4)
+  while reader.isRunning && Date() < deadline {
+    RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+  }
+  if reader.isRunning { reader.terminate(); fail("provider stalled") }
+  if reader.terminationStatus != 0 || offer.readMs == nil { fail("no receipt") }
+  if io.finishOffer(offer, count: count) != "read" { fail("lost read") }
+}
+
+run("an unread offer survives as text but cannot overwrite a newer copy") {
+  let offer = PasteOffer("keep")
+  guard let count = io.writeText(offer.text, offer: offer) else { fail("no offer") }
+  guard io.finishOffer(offer, count: count) == "kept",
+        board.string(forType: .string) == offer.text, offer.readMs == nil else { fail("no durable text") }
+  let later = PasteOffer("expired")
+  guard let next = io.writeText(later.text, offer: later) else { fail("no second offer") }
+  _ = io.writeText("copied")
+  if io.finishOffer(later, count: next) != "replaced" { fail("missed intervening copy") }
+  if io.writeText("stale", replacing: next) != nil || board.string(forType: .string) != "copied" {
+    fail("clobbered a later copy")
+  }
+}
+
+run("file promises are not requested when preserving ordinary text") {
+  let item = NSPasteboardItem()
+  item.setString("safe", forType: .string)
+  item.setData(Data([1]), forType: NSPasteboard.PasteboardType("com.apple.pasteboard.promised-file-url"))
+  board.clearContents()
+  guard board.writeObjects([item]) else { fail("cannot seed promised file") }
+  let types = io.snapshot().items.flatMap { $0.entries.map { $0.type } }
+  if !types.contains(NSPasteboard.PasteboardType.string.rawValue) ||
+     types.contains("com.apple.pasteboard.promised-file-url") { fail("wrong snapshot flavors") }
+}
+
+run("identify packaged Electron apps with renamed frameworks") {
+  let app = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".app")
+  let archive = app.appendingPathComponent("Contents/Resources/app.asar")
+  let framework = app.appendingPathComponent("Contents/Frameworks/Electron Framework.framework")
+  defer { try? FileManager.default.removeItem(at: app) }
+  do {
+    try FileManager.default.createDirectory(at: archive.deletingLastPathComponent(), withIntermediateDirectories: true)
+    if isElectronBundle(app) { fail("ordinary Mac bundle") }
+    try Data().write(to: archive)
+    if !isElectronBundle(app) { fail("renamed framework missed") }
+    try FileManager.default.removeItem(at: archive)
+    try FileManager.default.createDirectory(at: framework, withIntermediateDirectories: true)
+    if !isElectronBundle(app) { fail("unpacked Electron missed") }
+  } catch { fail("bundle fixture: \(error)") }
 }
