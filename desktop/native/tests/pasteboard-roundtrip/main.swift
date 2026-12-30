@@ -87,6 +87,29 @@ run("only a subsequent clipboard write waits for the remainder of the chord") {
   if gate.remaining(at: 101_000_001) != 0 { fail("settle exceeded deadline") }
 }
 
+run("system keyboard focus takes priority over stale workspace identity") {
+  if FrontApp.destination(keyboard: 42, workspace: 3061) != 42 { fail("stale menu target") }
+  if FrontApp.destination(keyboard: 0, workspace: 42) != 42 { fail("missing AX fallback") }
+  if FrontApp.destination(keyboard: 0, workspace: 0) != 0 { fail("invented target") }
+}
+
+run("Electron missing focus recovers or posts one keyboard paste, never an AX press too") {
+  var reads = 0
+  let recovered: Int? = awaitElectronField(read: { reads += 1; return reads == 3 ? 42 : nil },
+                                           stillFront: { true }, pause: {})
+  if recovered != 42 || reads != 3 { fail("did not wait for focus") }
+  let absent: Int? = awaitElectronField(read: { nil }, stillFront: { true }, pause: {})
+  let focus = PasteFocus.compare(absent, nil, equal: ==)
+  var keys = 0
+  var presses = 0
+  for state in [focus, .changed] {
+    let result = dispatchPaste(focus: state, menu: { presses += 1; return .success },
+                               keyboard: { keys += 1; return true })
+    if result.sent != (state == .unknown) { fail("unsafe dispatch") }
+  }
+  if keys != 1 || presses != 0 { fail("wrong route or duplicate") }
+}
+
 run("Electron paste uses plain command V and never retries an ambiguous press") {
   for modifiers in [1, 2, 4, 8, nil] as [Int?] {
     if isPlainPasteShortcut("v", modifiers: modifiers) { fail("accepted another shortcut") }

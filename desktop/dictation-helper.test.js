@@ -168,6 +168,9 @@ test("paste-last gets the full key-release budget and ordinary pastes tolerate b
 });
 
 test("a paste answer: sent is success, not posted hands over, no answer is lost", () => {
+  // Even a late consumer may still read the offer. No second chord.
+  assert.deepEqual(interpretNativePaste({ t: "paste", sent: true, ok: false, reason: "paste-unread" }),
+    { kind: "blocked", reason: "paste-unread" });
   const ok = interpretNativePaste({ t: "paste", ok: true, sent: true, verification: "verified", changeCount: 9 });
   assert.equal(ok.kind, "success");
   assert.equal(ok.verified, true);
@@ -175,10 +178,10 @@ test("a paste answer: sent is success, not posted hands over, no answer is lost"
   for (const verification of ["unreadable", "unverified", "skipped"]) {
     assert.equal(interpretNativePaste({ t: "paste", ok: true, sent: true, verification }).verified, false);
   }
-  for (const reason of ["clipboard-changed", "focus-changed", "modifiers-held"]) {
+  for (const reason of ["clipboard-changed", "focus-changed", "modifiers-held", "front-mismatch"]) {
     assert.equal(interpretNativePaste({ t: "paste", reason }).kind, "blocked");
   }
-  for (const reason of ["not-trusted", "front-mismatch", "clipboard-write-failed", "post-failed"]) {
+  for (const reason of ["not-trusted", "clipboard-write-failed", "post-failed"]) {
     const out = interpretNativePaste({ t: "paste", ok: false, sent: false, reason, reverted: true });
     assert.equal(out.kind, "fallback");
     assert.equal(out.reason, `native-${reason}`);
@@ -363,6 +366,8 @@ test("PasteboardIO: a clipboard round trip on a private pasteboard gives back ev
     "verify the inserted words and selection, including UTF-16 offsets",
     "a transiently missing accessibility field is not a confirmed focus change",
     "only a subsequent clipboard write waits for the remainder of the chord",
+    "system keyboard focus takes priority over stale workspace identity",
+    "Electron missing focus recovers or posts one keyboard paste, never an AX press too",
     "Electron paste uses plain command V and never retries an ambiguous press",
     "another process reads the offer without a self-generated receipt",
     "an unread offer survives as text but cannot overwrite a newer copy",

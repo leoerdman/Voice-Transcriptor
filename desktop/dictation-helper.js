@@ -295,7 +295,7 @@ function interpretNativePaste(answer) {
   if (answer.t === LOST) {
     return { kind: "lost", reason: answer.reason === "exit" ? "native-paste-helper-exited" : "native-paste-unanswered" };
   }
-  if (["clipboard-changed", "focus-changed", "modifiers-held"].includes(answer.reason)) {
+  if (["clipboard-changed", "focus-changed", "modifiers-held", "paste-unread", "front-mismatch"].includes(answer.reason)) {
     return { kind: "blocked", reason: answer.reason };
   }
   if (answer.ok && answer.sent) {

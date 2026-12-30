@@ -142,17 +142,38 @@ struct FrontApp {
   var bundleId: String
   var name: String
 
-  var json: [String: Any] { ["pid": Int(pid), "bundleId": bundleId, "name": name] }
+  let workspacePid: Int32
+  let keyboardPid: Int32
 
-  /// LaunchServices' front app, kept current by the main run loop the
-  /// helper runs (NSWorkspace updates it from its notifications).
+  var json: [String: Any] {
+    ["pid": Int(pid), "bundleId": bundleId, "name": name,
+     "workspacePid": Int(workspacePid), "keyboardPid": Int(keyboardPid)]
+  }
+
+  // NSWorkspace is notification-driven. Query the system keyboard owner
+  // independently, including on the last check just before dispatch.
+  static func keyboardOwner() -> Int32 {
+    let system = AXUIElementCreateSystemWide()
+    AXUIElementSetMessagingTimeout(system, 0.10)
+    var raw: CFTypeRef?
+    var pid: pid_t = 0
+    guard AXUIElementCopyAttributeValue(system, kAXFocusedApplicationAttribute as CFString, &raw) == .success,
+          let raw = raw, CFGetTypeID(raw) == AXUIElementGetTypeID(),
+          AXUIElementGetPid(raw as! AXUIElement, &pid) == .success else { return 0 }
+    return pid
+  }
+
+  static func destination(keyboard: Int32, workspace: Int32) -> Int32 {
+    keyboard > 0 ? keyboard : workspace
+  }
+
   static func current() -> FrontApp? {
-    guard let app = NSWorkspace.shared.frontmostApplication else { return nil }
-    return FrontApp(
-      pid: app.processIdentifier,
-      bundleId: app.bundleIdentifier ?? "",
-      name: app.localizedName ?? ""
-    )
+    let workspace = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+    let keyboard = keyboardOwner()
+    let pid = destination(keyboard: keyboard, workspace: workspace)
+    guard pid > 0, let app = NSRunningApplication(processIdentifier: pid) else { return nil }
+    return FrontApp(pid: pid, bundleId: app.bundleIdentifier ?? "",
+                    name: app.localizedName ?? "", workspacePid: workspace, keyboardPid: keyboard)
   }
 }
 
@@ -316,8 +337,11 @@ func electronPasteCommand(_ pid: Int32) -> AXUIElement? {
 
 // A timed-out AXPress may still execute. Only a definite refusal permits
 // switching to the keyboard. A successful press still needs verification.
-func dispatchPaste(menu: (() -> AXError)?, keyboard: () -> Bool) -> (route: String, error: AXError?, sent: Bool) {
-  if let press = menu {
+func dispatchPaste(focus: PasteFocus = .unchanged, menu: (() -> AXError)?, keyboard: () -> Bool) -> (route: String, error: AXError?, sent: Bool) {
+  // Electron can acknowledge AXPress without consuming the clipboard
+  // when it exposes no focused element. Choose one route before posting.
+  guard focus != .changed else { return ("blocked", nil, false) }
+  if focus == .unchanged, let press = menu {
     let status = press()
     switch status {
     case .actionUnsupported, .invalidUIElement, .notImplemented:
@@ -344,6 +368,22 @@ func focusedField(pid: Int32) -> AXUIElement? {
   let field = element as! AXUIElement
   AXUIElementSetMessagingTimeout(field, 0.25)
   return field
+}
+
+// AXManualAccessibility may return before Chromium publishes focus.
+// Wait only for a missing field, never select a different editor ourselves.
+func awaitElectronField<T>(read: () -> T?, stillFront: () -> Bool,
+                           pause: () -> Void = { usleep(20_000) }) -> T? {
+  let start = DispatchTime.now().uptimeNanoseconds
+  for attempt in 0...6 {
+    if attempt > 0 {
+      if DispatchTime.now().uptimeNanoseconds - start >= 120_000_000 { break }
+      pause()
+    }
+    guard stillFront() else { break }
+    if let field = read() { return field }
+  }
+  return nil
 }
 
 // A missing AX response is unknown, never proof of a focus switch.

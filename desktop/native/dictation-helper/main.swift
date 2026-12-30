@@ -217,7 +217,9 @@ func handlePaste(_ obj: [String: Any], id: Int) {
   let menu = electron && !keyboardOnly ? electronPasteCommand(pid) : nil
   answer["electron"] = electron
   answer["menuAvailable"] = menu != nil
-  let field = focusedField(pid: pid)
+  let field = electron && !keyboardOnly
+    ? awaitElectronField(read: { focusedField(pid: pid) }, stillFront: { FrontApp.current()?.pid == pid })
+    : focusedField(pid: pid)
   let expectation = verify ? field.flatMap { PasteExpectation(field: $0, text: text) } : nil
   if verify { ms["verifyBefore"] = elapsedMs(step) }
 
@@ -233,7 +235,7 @@ func handlePaste(_ obj: [String: Any], id: Int) {
     return finish("clipboard-changed")
   }
   answer["readBeforeDispatch"] = offer?.readMs != nil
-  let dispatched = dispatchPaste(menu: menu.map { item in
+  let dispatched = dispatchPaste(focus: focus, menu: menu.map { item in
     { AXUIElementPerformAction(item, kAXPressAction as CFString) }
   }) {
     guard FrontApp.current()?.pid == pid,
@@ -252,6 +254,7 @@ func handlePaste(_ obj: [String: Any], id: Int) {
   ms["post"] = elapsedMs(step)
 
   pasteGate.posted(at: DispatchTime.now().uptimeNanoseconds, milliseconds: intField(obj, "settleMs", 100))
+  let postedAt = DispatchTime.now().uptimeNanoseconds
   if !verify {
     answer["verification"] = "skipped"
   } else if let expectation = expectation, let field = field {
@@ -262,7 +265,16 @@ func handlePaste(_ obj: [String: Any], id: Int) {
     answer["verification"] = "unreadable"
   }
   if let offer = offer {
+    // AX verification normally covers this interval. With no AX field,
+    // allow the asynchronous provider the same time on the main run loop.
+    while offer.readMs == nil && elapsedMs(postedAt) < 300 &&
+          systemPasteboard.changeCount == written {
+      usleep(5_000)
+    }
     answer["readMs"] = offer.readMs ?? -1
+    if offer.readMs == nil && answer["verification"] as? String != "verified" {
+      return finish(systemPasteboard.changeCount == written ? "paste-unread" : "clipboard-changed")
+    }
     if offer.readMs != nil { finishPendingOffer("dispatch") }
   }
   answer["ok"] = true

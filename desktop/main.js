@@ -4019,6 +4019,8 @@ function systemPasteAccelerator() {
  */
 function recordingStatusForPasteFailure(reason, pasteAccel = pasteLastAccelerator()) {
   const r = String(reason || "").toLowerCase();
+  if (r === "front-mismatch") return pasteAccel ? `Focus changed · Retry ${pasteAccel}` : "Focus changed · Check history";
+  if (r === "paste-unread") return "Check paste · Click field and ⌘V if missing";
   if (r.endsWith("clipboard-changed")) return "Clipboard changed — paste cancelled";
   // The capability preflight refused to even try (./paste-capability):
   // the grant is missing, or it survived the re-signed install and no
@@ -4308,12 +4310,15 @@ async function getLinuxFrontmostAppInfo() {
  */
 async function getFrontmostAppIdentityFast() {
   if (process.platform !== "darwin") return null;
-  // The dictation helper answers from NSWorkspace in-process — no spawn
+  // The dictation helper checks the system keyboard owner in-process — no spawn
   // at all, and it knows the bundle id the verification policy keys on.
   // Bounded short: it serves requests in order, and lsappinfo below is
   // the answer whenever it is busy or absent.
   const native = await dictationHelper.request("front-app", {}, { timeoutMs: 300 });
   if (native && native.t === "front-app" && Number(native.pid) > 0) {
+    if (native.keyboardPid && native.workspacePid && native.keyboardPid !== native.workspacePid) {
+      logPasteTrace("focus_disagreement", { keyboardPid: native.keyboardPid, workspacePid: native.workspacePid });
+    }
     return {
       name: String(native.name || ""),
       pid: Number(native.pid),
@@ -5767,8 +5772,7 @@ async function tryNativePaste(text, target, options, trace) {
     file: options.attachment || "",
     bundleId: effectiveTarget.bundleId,
     manual: options.trigger === "hotkey",
-    // The helper refuses to post unless this app is in front; when it is
-    // not (focus moved, activation needed), the ladder activates it.
+    // A subsequent focus switch must not reactivate the old destination.
     pid: Number(effectiveTarget.pid) || 0,
     verify,
     modifierPlan: planModifierRelease({
@@ -5800,6 +5804,8 @@ async function tryNativePaste(text, target, options, trace) {
     changeCount: answer?.changeCount ?? null,
     readBeforeDispatch: answer?.readBeforeDispatch ?? null,
     readMs: answer?.readMs ?? null,
+    keyboardPid: Number(answer?.front?.keyboardPid) || 0,
+    workspacePid: Number(answer?.front?.workspacePid) || 0,
     frontPid: Number(answer?.front?.pid) || 0,
     frontBundleId: String(answer?.front?.bundleId || ""),
   };
