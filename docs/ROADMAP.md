@@ -5,6 +5,11 @@ holds only what has a date and a person to do it.
 
 ## Owner
 
+- **2027-01-01 — start the cross-platform architecture upgrade (Leo / Codex).**
+  Follow the [step-by-step migration plan](../ARCHITECTURE_UPGRADE.md).
+  Verify cloud dictation without Python, local worker shutdown, capsule
+  lifecycle, GPU memory, data compatibility and rollback on each platform.
+
 - **2027-01-13 — revisit macOS updates from GitHub Releases.**
   Extend the existing release check with a verified download and a user-confirmed
   Update & Restart flow. Check signing and notarization requirements, preserve
