@@ -34,6 +34,7 @@ from backend.deepgram_recovery import (
     InterimEvidence,
     RecoveryReport,
     covered_spans,
+    evidence_from_session,
     pcm_span_wav,
     recover_spans,
     recovery_budget_sec,
@@ -120,6 +121,24 @@ class UncoveredSpanTests(unittest.TestCase):
             None,
         )
         self.assertEqual(spans, [(4.7, 5.9)])
+
+    def test_merged_word_end_does_not_reopen_answered_silence(self):
+        segments = [_segment(0.0, 5.56, [("слово", 0.0, 5.56)])]
+        from backend.deepgram_dual import DualLiveSession
+        from backend.remote_deepgram_live import DeepgramLiveSession
+
+        first, second = DeepgramLiveSession("test"), DeepgramLiveSession("test")
+        first._latest_interim_window_end = 8.25
+        second._empty_final_end = 8.25
+        evidence = evidence_from_session(DualLiveSession(first, second))
+        self.assertEqual(evidence.reported_end_sec, 8.25)
+        self.assertEqual(uncovered_spans(8.25, segments, evidence), [])
+        voiced = InterimEvidence(reported_end_sec=8.25, speech_spans=((6.0, 7.5),))
+        self.assertTrue(uncovered_spans(8.25, segments, voiced))
+        # Explicit holes and bytes after a socket death still need repair.
+        hole = InterimEvidence(reported_end_sec=8.25, hole_spans=((6.0, 7.0),))
+        self.assertEqual(uncovered_spans(8.25, segments, hole), [(5.7, 7.3)])
+        self.assertEqual(uncovered_spans(8.25, segments, evidence, 8.25, audio_sec=10.0), [(7.95, 10.0)])
 
     def test_b_voiced_tail_past_the_last_final_becomes_a_span(self):
         segments = [_segment(0.0, 8.0, [("слово", 0.0, 8.0)])]

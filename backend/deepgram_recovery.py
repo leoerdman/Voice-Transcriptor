@@ -177,6 +177,9 @@ class InterimEvidence:
     # After this much silence Deepgram OWES an ``UtteranceEnd``; a gap
     # longer than it with none inside is the unexplained one.
     utterance_end_sec: float = DeepgramLiveConfig.utterance_end_ms / 1000.0
+    # A merged transcript ends at its last word, even when the decoder
+    # already answered for all the silence that follows.
+    reported_end_sec: float = 0.0
 
 
 def evidence_from_session(session: Any) -> InterimEvidence:
@@ -187,6 +190,7 @@ def evidence_from_session(session: Any) -> InterimEvidence:
     have to know which one it was handed.
     """
     return InterimEvidence(
+        reported_end_sec=float(getattr(session, "reported_end_sec", 0.0)),
         hole_spans=tuple(session.coverage_hole_spans()),
         speech_spans=tuple(session.interim_speech_spans()),
         # Read as given: ``or <default>`` turned a legitimately
@@ -264,6 +268,13 @@ def missing_spans(
         covered_end,
         max((as_float(seg.get("end")) for seg in segments or []), default=0.0),
     )
+
+    # A positive speech observation still wins over a silent final from
+    # the other stream. Explicit holes and socket loss remain independent.
+    if evidence.reported_end_sec > reported_end and not intersect_spans(
+        evidence.speech_spans, [(reported_end, evidence.reported_end_sec)]
+    ):
+        reported_end = evidence.reported_end_sec
 
     candidates: list[tuple[float, float]] = []
 

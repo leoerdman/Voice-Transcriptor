@@ -1489,6 +1489,16 @@ class DualLiveSession:
         return out
 
     @property
+    def reported_end_sec(self) -> float:
+        # Word regrouping drops final windows and trailing silence. Keep
+        # the same coverage union as committed_segments for recovery.
+        return max(
+            (getattr(reading, "reported_end_sec", 0.0)
+             for reading in (self.primary, self.secondary) if reading is not None),
+            default=0.0,
+        )
+
+    @property
     def interim_window_end(self) -> float:
         """The furthest either reading's decoder has reached.
 

@@ -3167,6 +3167,23 @@ class DeepgramLiveSession:
             pcm16_bytes_per_sec(self._cfg.sample_rate)
         )
 
+    @property
+    def reported_end_sec(self) -> float:
+        """End of the provider's answered windows, including silence."""
+        # Deepgram has ANSWERED for the audio up to here — with words in
+        # a final, or with an empty final saying that window held none.
+        # The second kind is coverage just as much as the first: audio
+        # the decoder looked at and reported nothing in is not an
+        # unflushed tail, and counting it as one is what kept a stop
+        # waiting for words the provider had already denied (B-005).
+        return max(
+            max(
+                (float(seg.get("end", 0.0) or 0.0) for seg in self._finalized_segments),
+                default=0.0,
+            ),
+            self._empty_final_end,
+        )
+
     def _tail_coverage(self) -> tuple[float, float, float, float]:
         """What is unflushed at the end of the stream.
 
@@ -3208,19 +3225,7 @@ class DeepgramLiveSession:
         streamed_sec = self._streamed_seconds(
             max(self.stats.bytes_offered, self.stats.bytes_sent)
         )
-        # Deepgram has ANSWERED for the audio up to here — with words in
-        # a final, or with an empty final saying that window held none.
-        # The second kind is coverage just as much as the first: audio
-        # the decoder looked at and reported nothing in is not an
-        # unflushed tail, and counting it as one is what kept a stop
-        # waiting for words the provider had already denied (B-005).
-        covered_end = max(
-            max(
-                (float(seg.get("end", 0.0) or 0.0) for seg in self._finalized_segments),
-                default=0.0,
-            ),
-            self._empty_final_end,
-        )
+        covered_end = self.reported_end_sec
         raw_tail_gap = streamed_sec - covered_end
         # Recognised speech lying past the last final. Spans are clipped
         # to the uncovered region and merged, so overlapping interims
