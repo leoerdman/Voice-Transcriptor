@@ -3,7 +3,7 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 
-const { createCapsulePower, capsulePressMetricLine } = require("./capsule-power");
+const { CAPSULE_IDLE_MS, createCapsulePower, capsulePressMetricLine } = require("./capsule-power");
 const { mainSource, topLevelFunctionSource } = require("./main-source");
 
 function fakeWindow() {
@@ -12,6 +12,8 @@ function fakeWindow() {
     calls,
     destroyed: false,
     isDestroyed() { return this.destroyed; },
+    isVisible() { return false; },
+    destroy() { this.destroyed = true; },
     hide() { calls.push("hide"); },
     webContents: { setBackgroundThrottling(on) { calls.push(`throttle:${on}`); } },
   };
@@ -53,9 +55,26 @@ test("the press metric is one line, and absent without a press time", () => {
   assert.equal(capsulePressMetricLine({ pressedAt: 0, now: 5, status: "x" }), "");
 });
 
-test("main.js keeps the capsule window instead of tearing it down on a timer", () => {
-  assert.doesNotMatch(mainSource, /RECORDING_STATUS_CAPSULE_TEARDOWN_MS/);
-  assert.doesNotMatch(mainSource, /scheduleRecordingStatusCapsuleTeardown/);
+test("idle release is cancelled during reuse and repeated hides cannot defer it", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const power = createCapsulePower();
+  const w = fakeWindow();
+  power.sleep(w);
+  t.mock.timers.tick(CAPSULE_IDLE_MS - 1);
+  power.cancelRelease();
+  t.mock.timers.tick(2);
+  assert.equal(w.destroyed, false);
+  power.awake(w);
+  power.sleep(w);
+  t.mock.timers.tick(CAPSULE_IDLE_MS - 1);
+  power.sleep(w);
+  t.mock.timers.tick(1);
+  assert.equal(w.destroyed, true);
+});
+
+test("main creates the capsule on demand and cancels release before awaiting load", () => {
+  assert.doesNotMatch(mainSource, /prewarmRecordingStatusCapsule/);
+  assert.match(topLevelFunctionSource("ensureRecordingStatusCapsuleWindow"), /\{\s*capsulePower\.cancelRelease\(\)/);
   assert.match(topLevelFunctionSource("hideRecordingStatusCapsule"), /capsulePower\.sleep\(/);
   assert.match(topLevelFunctionSource("revealRecordingStatusCapsule"), /capsulePower\.awake\(/);
 });

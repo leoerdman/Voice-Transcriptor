@@ -1,25 +1,17 @@
 "use strict";
 
-/**
- * The recording capsule window is built once, kept for the whole session
- * and only shown and hidden. What it costs while hidden is decided here,
- * in one place:
- *
- *   - asleep (hidden): `backgroundThrottling` on, so Chromium stops the
- *     page's timers and animation frames and the compositor has nothing
- *     to tick. This is what the old "destroy it after 8 s idle" policy
- *     bought with a 110-380 ms re-create on the next press: a hidden window
- *     created with throttling off kept its compositor running (~13% of a
- *     core at idle, and the shared GPU process with it).
- *   - awake (about to be shown / shown): throttling off. The capsule is a
- *     `focusable: false` window that the OS never treats as the active
- *     one, so with throttling on its level wave and timer would stall
- *     while it is on screen.
- *
- * `awake` runs before the first paint is sent and before `showInactive`,
- * `sleep` hides the window and then throttles it. Both are idempotent.
- */
+// Keep rapid dictations responsive while releasing the renderer after a pause.
+// Rebuilding the window previously took 110–380 ms on a cold press.
+const CAPSULE_IDLE_MS = 120_000;
+
 function createCapsulePower({ log = () => { } } = {}) {
+  let releaseTimer = null;
+
+  function cancelRelease() {
+    clearTimeout(releaseTimer);
+    releaseTimer = null;
+  }
+
   function setThrottling(win, on) {
     try {
       win.webContents.setBackgroundThrottling(on);
@@ -30,7 +22,9 @@ function createCapsulePower({ log = () => { } } = {}) {
     }
   }
   return {
+    cancelRelease,
     awake(win) {
+      cancelRelease();
       if (!win || win.isDestroyed()) return;
       setThrottling(win, false);
     },
@@ -38,6 +32,12 @@ function createCapsulePower({ log = () => { } } = {}) {
       if (!win || win.isDestroyed()) return;
       try { win.hide(); } catch { }
       setThrottling(win, true);
+      if (releaseTimer) return;
+      releaseTimer = setTimeout(() => {
+        releaseTimer = null;
+        if (!win.isDestroyed() && !win.isVisible()) win.destroy();
+      }, CAPSULE_IDLE_MS);
+      releaseTimer.unref();
     },
   };
 }
@@ -49,4 +49,4 @@ function capsulePressMetricLine({ pressedAt, now, status }) {
   return `[recording-capsule] press_to_capsule_visible_ms=${Math.max(0, now - pressed)} status="${status}"`;
 }
 
-module.exports = { createCapsulePower, capsulePressMetricLine };
+module.exports = { CAPSULE_IDLE_MS, createCapsulePower, capsulePressMetricLine };

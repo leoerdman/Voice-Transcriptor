@@ -71,7 +71,7 @@ class SplitChannelsTests(unittest.TestCase):
             src = Path(td) / "stereo.wav"
             _stereo_wav(src)
             with mock.patch.object(
-                audio.sf, "read", side_effect=AssertionError("whole file read")
+                sf, "read", side_effect=AssertionError("whole file read")
             ):
                 audio.split_channels(str(src))
 
@@ -90,7 +90,7 @@ class SplitChannelsTests(unittest.TestCase):
                     raise OSError("disk full")
                 return real_soundfile(*args, **kwargs)
 
-            with mock.patch.object(audio.sf, "SoundFile", flaky):
+            with mock.patch.object(sf, "SoundFile", flaky):
                 with self.assertRaises(OSError):
                     audio.split_channels(str(src))
             leftovers = sorted(p.name for p in Path(td).glob("*.tmp-*"))

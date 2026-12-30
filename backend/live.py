@@ -3,9 +3,10 @@ import contextlib
 import logging
 from dataclasses import dataclass
 from collections import deque
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
-import numpy as np
+if TYPE_CHECKING:
+    import numpy as np
 
 from backend.audio_constants import LIVE_SAMPLE_RATE_HZ
 from backend.transcribe import transcribe_audio
@@ -201,7 +202,9 @@ class LiveSession:
         tail = pool[-3:]
         return " ".join(str(s.get("text") or "") for s in tail).strip()
 
-    def _get_last_samples(self, n: int) -> np.ndarray:
+    def _get_last_samples(self, n: int) -> "np.ndarray":
+        import numpy as np
+
         if n <= 0 or self._ring_samples <= 0:
             return np.zeros((0,), dtype=np.float32)
         need = min(int(n), int(self._ring_samples))
@@ -229,6 +232,8 @@ class LiveSession:
             chunk = chunk[: len(chunk) - 1]
         if not chunk:
             return
+
+        import numpy as np
 
         pcm = np.frombuffer(chunk, dtype=np.int16)
         audio = (pcm.astype(np.float32) / 32768.0).clip(-1.0, 1.0)

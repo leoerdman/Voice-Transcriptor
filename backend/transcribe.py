@@ -9,10 +9,10 @@ import sys
 import threading
 import time
 from collections import OrderedDict
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
-import numpy as np
-import soundfile as sf
+if TYPE_CHECKING:
+    import numpy as np
 # WhisperModel is imported lazily inside `_model()` so the faster_whisper
 # cold-import (ctranslate2 + tokenizers + huggingface_hub, ~1 s) does NOT
 # block backend startup. /api/health becomes responsive seconds earlier,
@@ -400,7 +400,7 @@ def start_idle_model_sweeper() -> None:
         _idle_sweeper_thread.start()
 
 
-def _probe_tone(seconds: float = 0.5) -> np.ndarray:
+def _probe_tone(seconds: float = 0.5) -> "np.ndarray":
     """Deterministic low-level tone used to warm the decode path.
 
     Silence is not enough: with ``vad_filter=True`` the VAD discards a
@@ -409,6 +409,8 @@ def _probe_tone(seconds: float = 0.5) -> np.ndarray:
     encoder/decoder initialisation cost. A quiet tone passes the VAD gate
     and forces that work to happen off the critical path.
     """
+    import numpy as np
+
     n = max(1, int(seconds * LIVE_SAMPLE_RATE_HZ))
     t = np.arange(n, dtype=np.float32) / float(LIVE_SAMPLE_RATE_HZ)
     return (0.05 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
@@ -433,6 +435,8 @@ def warm_model(model_name: str, probe: bool = False) -> Dict[str, float]:
     load_ms = int((time.perf_counter() - started) * 1000)
     probe_ms = 0
     if probe:
+        import numpy as np
+
         probe_started = time.perf_counter()
         # Two passes, because the two costly lazy initialisations sit on
         # different code paths: the Silero VAD model is loaded on the
@@ -546,7 +550,7 @@ _WHISPER_TRANSCRIBE_DEFAULTS = {
 
 
 def transcribe_audio(
-    audio_16k_mono: np.ndarray,
+    audio_16k_mono: "np.ndarray",
     model_name: str,
     language: Optional[str] = None,
     vad_filter: bool = True,
@@ -645,6 +649,8 @@ def transcribe_file(
             # (``_undecodable_wav_result``, ``transcribe_audio``): the
             # same empty recognition must describe the same recording
             # whichever entry point it came through (BE-22).
+            import soundfile as sf
+
             return _empty_transcribe_result(sf.info(path_wav_16k_mono).duration)
         raise
 
@@ -665,6 +671,8 @@ def _transcribe_file_gigaam(
     a rate outside the contract is a pipeline bug and must fail loudly
     rather than be silently resampled with lossy math.
     """
+    import soundfile as sf
+
     audio, sr = sf.read(path_wav_16k_mono, dtype="float32", always_2d=True)
     if sr != LIVE_SAMPLE_RATE_HZ:
         raise ValueError(

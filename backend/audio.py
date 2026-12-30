@@ -15,9 +15,6 @@ import uuid
 from pathlib import Path
 from typing import Optional, Tuple
 
-import numpy as np
-import soundfile as sf
-
 # 1.1.25: SSOT for the canonical live-streaming sample rate.
 # Replaces in-file literals at the validation, write_wav default,
 # split_channels resample, and conversion paths so the Deepgram
@@ -415,6 +412,8 @@ def ensure_wav_16k(path_in: str, path_out: str, channels: Optional[int] = 1) -> 
     be accepted; anything else raises ``FfmpegMissingError`` or names what
     is wrong with the WAV.
     """
+    import soundfile as sf
+
     ext = os.path.splitext(path_in)[1].lower()
 
     def _channels_fit(count: int) -> bool:
@@ -501,6 +500,8 @@ def write_wav_from_pcm16_stream(pcm_path: str, path_wav: str, sr: int = LIVE_SAM
     errors on failure; the partially written target is the caller's
     tmp file to clean up (same contract as ``write_wav``).
     """
+    import soundfile as sf
+
     frames_written = 0
     with open(pcm_path, "rb") as src, sf.SoundFile(
         path_wav, mode="w", samplerate=sr, channels=1, subtype="PCM_16"
@@ -509,16 +510,15 @@ def write_wav_from_pcm16_stream(pcm_path: str, path_wav: str, sr: int = LIVE_SAM
             chunk = src.read(_PCM16_STREAM_CHUNK_FRAMES * 2)
             if not chunk:
                 break
-            # A trailing odd byte would make frombuffer raise; the
+            # A trailing odd byte is not a complete sample; the
             # caller has already normalised the readable size, but stay
             # defensive at the stream boundary too.
             if len(chunk) % 2:
                 chunk = chunk[:-1]
                 if not chunk:
                     break
-            block = np.frombuffer(chunk, dtype=np.int16)
-            dst.write(block)
-            frames_written += block.size
+            dst.buffer_write(chunk, dtype="int16")
+            frames_written += len(chunk) // 2
     return frames_written
 
 
@@ -527,6 +527,8 @@ def split_channels(path_wav_16k: str) -> Tuple[Optional[str], Optional[str]]:
 
     Returns (ch1_path, ch2_path). If mono, returns (mono_path, None) with mono_path=None (caller can use original).
     """
+    import soundfile as sf
+
     with sf.SoundFile(path_wav_16k) as probe:
         if probe.samplerate != LIVE_SAMPLE_RATE_HZ:
             raise AudioError(f"Expected {LIVE_SAMPLE_RATE_HZ} Hz WAV input")

@@ -529,10 +529,7 @@ let win = null;
 let recordingStatusWindow = null;
 let recordingStatusWindowLoadPromise = null;
 let recordingStatusWindowReady = false;
-// The capsule window is built once after startup (prewarmRecordingStatusCapsule)
-// and only shown/hidden; its idle cost is handled by ./capsule-power
-// (throttling on while hidden). It is rebuilt only when the window or its
-// page process is gone (window-liveness below).
+// Allocate on first use and reuse across closely spaced recordings.
 const capsulePower = createCapsulePower({ log: (line) => appendMainLog(line) });
 // Hotkey press time of the recording whose capsule is not on screen yet;
 // consumed by the first reveal (press_to_capsule_visible_ms).
@@ -621,8 +618,6 @@ const RECORDING_STATUS_TERMINAL_DWELL_MS = 900;
  *  whose clicks are taken by the in-process mouse helper and never reach
  *  the window server, avoids that (Ultra-Audit 2026-11-20 H-03). */
 const RECORDING_STATUS_CAPSULE_ACTIVATE_SUPPRESS_MS = 700;
-// How long after app ready the capsule is built in the background.
-const RECORDING_STATUS_CAPSULE_PREWARM_DELAY_MS = 1500;
 
 /** How often the monitor re-reads the renderer's auto-stop settings. The
  *  user can change them mid-recording from Settings. */
@@ -2292,6 +2287,7 @@ function installRecordingStatusCapsuleIpc() {
 }
 
 async function ensureRecordingStatusCapsuleWindow() {
+  capsulePower.cancelRelease();
   if (!app.isReady()) return null;
   if (recordingStatusWindow && !recordingStatusWindow.isDestroyed()) {
     // The window OBJECT exists the moment `new BrowserWindow` returns —
@@ -2336,8 +2332,6 @@ async function ensureRecordingStatusCapsuleWindow() {
     // `paintWhenInitiallyHidden` turned off (1.6.24) this transparent,
     // non-focusable window revealed by `showInactive()` never started
     // painting: main logged the capsule visible and the user saw nothing.
-    // A hidden capsule costs nothing anyway — it is throttled
-    // (./capsule-power) and idle runs no animation and no frame loop.
     focusable: false,
     hasShadow: false,
     title: "Transcriptor Recording",
@@ -2372,7 +2366,10 @@ async function ensureRecordingStatusCapsuleWindow() {
   } catch (e) {
     appendMainLog(`[recording-capsule] span workspaces failed: ${e?.message || e}`);
   }
+  const capsuleWindow = recordingStatusWindow;
   recordingStatusWindow.on("closed", () => {
+    if (recordingStatusWindow !== capsuleWindow) return;
+    capsulePower.cancelRelease();
     recordingStatusWindow = null;
     recordingStatusWindowReady = false;
     recordingStatusWindowLoadPromise = null;
@@ -2380,7 +2377,6 @@ async function ensureRecordingStatusCapsuleWindow() {
   // A capsule whose page died is rebuilt, not reloaded: its readiness and
   // pending paints belong to the dead page, and `updateRecordingStatusCapsule`
   // already builds a fresh capsule from `recordingStatusCapsuleState`.
-  const capsuleWindow = recordingStatusWindow;
   windowLiveness.watch(capsuleWindow, {
     name: "recording-capsule",
     restore: () => {
@@ -2395,17 +2391,19 @@ async function ensureRecordingStatusCapsuleWindow() {
   recordingStatusWindowLoadPromise = recordingStatusWindow
     .loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`)
     .then(() => {
+      if (recordingStatusWindow !== capsuleWindow) return;
       recordingStatusWindowReady = true;
       recordingStatusCapsuleLastCreateMs = Date.now() - createStartedAt;
     })
     .catch((e) => {
+      if (recordingStatusWindow !== capsuleWindow) return;
       appendMainLog(`[recording-capsule] load failed: ${e?.message || e}`);
       if (recordingStatusWindow && !recordingStatusWindow.isDestroyed()) {
         recordingStatusWindow.destroy();
       }
     })
     .finally(() => {
-      recordingStatusWindowLoadPromise = null;
+      if (recordingStatusWindow === capsuleWindow) recordingStatusWindowLoadPromise = null;
     });
   await recordingStatusWindowLoadPromise;
   return recordingStatusWindow && !recordingStatusWindow.isDestroyed() ? recordingStatusWindow : null;
@@ -2867,16 +2865,6 @@ function notifyRendererVoiceTake(screenSessionId) {
  * finds it ready. Deferred off the startup path; a failure only means the
  * first press builds it the usual way.
  */
-function prewarmRecordingStatusCapsule() {
-  const timer = setTimeout(() => {
-    if (isQuitting) return;
-    void ensureRecordingStatusCapsuleWindow().catch((e) => {
-      appendMainLog(`[recording-capsule] prewarm failed: ${e?.message || e}`);
-    });
-  }, RECORDING_STATUS_CAPSULE_PREWARM_DELAY_MS);
-  try { timer.unref?.(); } catch { }
-}
-
 function hideRecordingStatusCapsule() {
   if (capsuleScreenHold) {
     capsuleScreenHold.resolvePainted(false);
@@ -10402,9 +10390,6 @@ app.whenReady().then(async () => {
   // skipped the startup event entirely and ended in a bare modal with
   // no window.
   await applyWindowLifecycleEvent(WINDOW_LIFECYCLE_EVENTS.startup);
-  // After the startup event: the capsule is built in the background and
-  // never delays the main window.
-  prewarmRecordingStatusCapsule();
 }).catch((err) => {
   // The whenReady chain has many awaits — IPC and tray setup, permission
   // probes, accessibility checks, and any one of
