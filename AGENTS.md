@@ -22,6 +22,31 @@ repository.
 5. Before edits, check `git status` and `git worktree list`, then keep changes
    atomic and commit only verified code.
 
+## Disk hygiene
+
+Requested by the user on 2027-01-02, after 13 GB of leftover trial builds had
+piled up in `desktop/dist/` (one 0.7–1.3 GB copy of the app per fix).
+
+1. Trial builds are disposable. Build into the default `desktop/dist/` output
+   so the next build replaces the last one. If a fix needs its own folder
+   (`desktop/dist/<name>`), delete that folder as soon as the fix is verified,
+   in the same session that created it.
+2. When a task ends, `desktop/dist/` holds at most the latest build and the
+   latest `release/`. Before deleting, check that no process runs from the
+   folder and that another session is not using it. Delete only what is
+   inside `desktop/dist/`; the installed app does not depend on it.
+3. Remove other rebuildable leftovers of your own work the same way: test
+   venvs in `/tmp`, temporary worktrees whose work is committed and merged.
+4. Recordings, transcripts and the rest of the app's user-data directory are
+   user data, never build leftovers. Do not delete them by hand, including
+   `evidence-*` folders, unless the user explicitly asks. Audio retention is
+   owned by `AUDIO_RETENTION_POLICIES` in `backend/main.py`; change the
+   policy there instead of cleaning files from outside.
+5. Local speech models are multi-gigabyte downloads in the Hugging Face
+   cache. Do not download one just for a test when a smaller one answers the
+   question, and remove what you downloaded for the test afterwards. The
+   list of models lives in `backend/model_catalog.py`.
+
 ## Verification commands (run before every commit)
 
 Backend (the interpreter version is `.python-version`; a local interpreter
